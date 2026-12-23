@@ -108,12 +108,19 @@ class TunnelService : VpnService() {
             )
             client = c
         }
+        val myClient = client!!
         thread = Thread {
             try {
-                client?.run()
+                myClient.run()
             } catch (e: Exception) {
-                TunnelState.log("fatal: ${e.message}")
-                TunnelState.status = "Gagal: ${e.message}"
+                // Exception dari sesi lama (mis. socket ditutup saat reconnect)
+                // bukan kegagalan sesi yang sedang berjalan.
+                if (client === myClient) {
+                    TunnelState.log("fatal: ${e.message}")
+                    TunnelState.status = "Gagal: ${e.message}"
+                } else {
+                    TunnelState.log("sesi lama berakhir: ${e.message}")
+                }
             }
         }.apply { name = "ftssh-tunnel"; isDaemon = true; start() }
         return START_NOT_STICKY

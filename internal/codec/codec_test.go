@@ -41,7 +41,8 @@ func TestRoundTripAllQTypes(t *testing.T) {
 					t.Fatalf("len=%d hasil beda: %+v", dataLen, got)
 				}
 			}
-			// Ukuran maksimum: packet yang dibangun server harus < 512 byte.
+			// Ukuran maksimum: packet yang dibangun server harus <= 1232 byte
+			// (client mengirim EDNS 4096; 1232 batas aman untuk resolver umum).
 			maxData := codec.Capacity(info.Code) - 12
 			if maxData < 0 {
 				maxData = 0
@@ -58,8 +59,8 @@ func TestRoundTripAllQTypes(t *testing.T) {
 			}
 			pkt := dnsmsg.Build(0x1234, 0x8580,
 				[]dnsmsg.Question{{Name: qname, Type: info.Code, Class: 1}}, ans)
-			if len(pkt) > 512 {
-				t.Fatalf("paket maksimum %d byte > 512 (qtype %s)", len(pkt), info.Name)
+			if len(pkt) > 1232 {
+				t.Fatalf("paket maksimum %d byte > 1232 (qtype %s)", len(pkt), info.Name)
 			}
 			// Dan tetap round-trip pada ukuran maks.
 			back, err := codec.DecodeRData(info.Code, rdatas, testDomain)

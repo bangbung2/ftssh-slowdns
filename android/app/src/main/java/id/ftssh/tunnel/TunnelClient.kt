@@ -174,7 +174,7 @@ class TunnelClient(
             val sock = udp ?: throw IOException("socket UDP tertutup")
             if (isVpn && !socketProtected) tryProtect("sebelum query")
             sock.send(DatagramPacket(pkt, pkt.size))
-            val deadline = System.currentTimeMillis() + 4000
+            val deadline = System.currentTimeMillis() + 2500
             while (System.currentTimeMillis() < deadline) {
                 sock.soTimeout =
                     maxOf(200, (deadline - System.currentTimeMillis()).toInt())

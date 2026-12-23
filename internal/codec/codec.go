@@ -79,23 +79,29 @@ func DecodeFrame(b []byte) (Frame, error) {
 // untuk satu jawaban QType tertentu. Disesuaikan agar paket jawaban
 // tetap < 512 byte untuk kompatibilitas resolver klasik.
 func Capacity(code uint16) int {
+	// Kapasitas frame maksimum per jawaban. Diperbesar dari rancangan awal
+	// (200 byte) agar downstream tidak terlalu lambat: client selalu
+	// mengirim EDNS OPT 4096, tetapi total paket jawaban tetap dijaga
+	// <= ~1232 byte (batas aman yang umum dihormati resolver) lewat
+	// nilai-nilai di bawah. Tipe berbasis nama domain tetap kecil karena
+	// batas panjang nama DNS 253 karakter.
 	switch code {
 	case dnsmsg.TypeA:
-		return 64 // 16 RR x 4 byte
+		return 124 // 31 RR x 4 byte
 	case dnsmsg.TypeAAAA:
-		return 128 // 8 RR x 16 byte
+		return 256 // 16 RR x 16 byte
 	case dnsmsg.TypeTXT, 99, 258, 261: // TXT SPF AVC RESINFO
-		return 200
+		return 900
 	case dnsmsg.TypeCNAME, dnsmsg.TypeNS, dnsmsg.TypePTR, 39, 7, 8, 9, 3, 4, 14, 17, 15, 36, 21, 18, 33, 35, 64, 65:
 		return 90 // berbasis nama domain (base32 mengembang)
 	case dnsmsg.TypeSOA:
 		return 90
-	case 13: // HINFO
-		return 200
+	case 13: // HINFO (dua char-string maks 255)
+		return 500
 	case 257: // CAA
 		return 210
 	default:
-		return 200
+		return 900
 	}
 }
 
