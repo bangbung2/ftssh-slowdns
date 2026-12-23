@@ -1,0 +1,2 @@
+# Hanya untuk panel FT SSH SlowDNS (user ftssh). Jangan diperlebar manual.
+ftssh ALL=(root) NOPASSWD: /usr/local/lib/ftssh/usermgr, /usr/bin/systemctl restart ftssh-server, /usr/bin/systemctl is-active ftssh-server, /usr/bin/systemctl is-active ftssh-panel, /usr/bin/systemctl is-active ssh

@@ -1,0 +1,31 @@
+[Unit]
+Description=FT SSH SlowDNS - panel web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ftssh
+Group=ftssh
+Environment=FTSSH_ETC=/etc/ftssh
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ftssh/panel/ftssh_panel.py serve
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# Sengaja TANPA CapabilityBoundingSet: sudo adalah binary setuid dan
+# butuh cap setuid/setgid/audit untuk jalan; bounding set minimal terbukti
+# membuat sudo gagal ("error initializing audit plugin").
+# Panel memakai sudo terbatas (sudoers) ke usermgr & systemctl, maka
+# NoNewPrivileges harus mati; sebagai gantinya panel berjalan sebagai
+# user sistem ftssh, bukan root, dan sudoers-nya hanya berisi perintah itu.
+# Python sendiri hanya mendapat CAP_NET_BIND_SERVICE secara ambient.
+NoNewPrivileges=false
+# true (bukan strict): helper usermgr perlu menulis /etc/passwd, /etc/shadow
+# dan /etc/group saat membuat akun SSH; strict akan membuat /etc read-only.
+ProtectSystem=true
+ReadWritePaths=/etc/ftssh
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=10000
+
+[Install]
+WantedBy=multi-user.target

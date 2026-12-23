@@ -1,0 +1,487 @@
+[
+ {
+  "name": "A",
+  "code": 1,
+  "tier": "recommended"
+ },
+ {
+  "name": "SOA",
+  "code": 6,
+  "tier": "recommended"
+ },
+ {
+  "name": "NS",
+  "code": 2,
+  "tier": "recommended"
+ },
+ {
+  "name": "CNAME",
+  "code": 5,
+  "tier": "recommended"
+ },
+ {
+  "name": "MR",
+  "code": 9,
+  "tier": "specific"
+ },
+ {
+  "name": "WKS",
+  "code": 11,
+  "tier": "raw"
+ },
+ {
+  "name": "MX",
+  "code": 15,
+  "tier": "recommended"
+ },
+ {
+  "name": "MINFO",
+  "code": 14,
+  "tier": "specific"
+ },
+ {
+  "name": "RP",
+  "code": 17,
+  "tier": "specific"
+ },
+ {
+  "name": "NSAP",
+  "code": 22,
+  "tier": "raw"
+ },
+ {
+  "name": "KEY",
+  "code": 25,
+  "tier": "raw"
+ },
+ {
+  "name": "SIG",
+  "code": 24,
+  "tier": "raw"
+ },
+ {
+  "name": "TXT",
+  "code": 16,
+  "tier": "recommended"
+ },
+ {
+  "name": "PX",
+  "code": 26,
+  "tier": "raw"
+ },
+ {
+  "name": "GPOS",
+  "code": 27,
+  "tier": "raw"
+ },
+ {
+  "name": "AAAA",
+  "code": 28,
+  "tier": "recommended"
+ },
+ {
+  "name": "NXT",
+  "code": 30,
+  "tier": "raw"
+ },
+ {
+  "name": "EID",
+  "code": 31,
+  "tier": "raw"
+ },
+ {
+  "name": "ATMA",
+  "code": 34,
+  "tier": "raw"
+ },
+ {
+  "name": "LOC",
+  "code": 29,
+  "tier": "raw"
+ },
+ {
+  "name": "SRV",
+  "code": 33,
+  "tier": "recommended"
+ },
+ {
+  "name": "MF",
+  "code": 4,
+  "tier": "specific"
+ },
+ {
+  "name": "NIMLOC",
+  "code": 32,
+  "tier": "raw"
+ },
+ {
+  "name": "MD",
+  "code": 3,
+  "tier": "specific"
+ },
+ {
+  "name": "RT",
+  "code": 21,
+  "tier": "specific"
+ },
+ {
+  "name": "PTR",
+  "code": 12,
+  "tier": "recommended"
+ },
+ {
+  "name": "IPSECKEY",
+  "code": 45,
+  "tier": "specific"
+ },
+ {
+  "name": "DS",
+  "code": 43,
+  "tier": "specific"
+ },
+ {
+  "name": "NAPTR",
+  "code": 35,
+  "tier": "specific"
+ },
+ {
+  "name": "NULL",
+  "code": 10,
+  "tier": "recommended"
+ },
+ {
+  "name": "RRSIG",
+  "code": 46,
+  "tier": "raw"
+ },
+ {
+  "name": "CERT",
+  "code": 37,
+  "tier": "specific"
+ },
+ {
+  "name": "MB",
+  "code": 7,
+  "tier": "specific"
+ },
+ {
+  "name": "DHCID",
+  "code": 49,
+  "tier": "raw"
+ },
+ {
+  "name": "X25",
+  "code": 19,
+  "tier": "raw"
+ },
+ {
+  "name": "DNSKEY",
+  "code": 48,
+  "tier": "specific"
+ },
+ {
+  "name": "NINFO",
+  "code": 56,
+  "tier": "raw"
+ },
+ {
+  "name": "NSEC3",
+  "code": 50,
+  "tier": "raw"
+ },
+ {
+  "name": "KX",
+  "code": 36,
+  "tier": "specific"
+ },
+ {
+  "name": "NSEC3PARAM",
+  "code": 51,
+  "tier": "raw"
+ },
+ {
+  "name": "AFSDB",
+  "code": 18,
+  "tier": "specific"
+ },
+ {
+  "name": "SMIMEA",
+  "code": 53,
+  "tier": "specific"
+ },
+ {
+  "name": "CDS",
+  "code": 59,
+  "tier": "specific"
+ },
+ {
+  "name": "CDNSKEY",
+  "code": 60,
+  "tier": "specific"
+ },
+ {
+  "name": "TALINK",
+  "code": 58,
+  "tier": "raw"
+ },
+ {
+  "name": "HIP",
+  "code": 55,
+  "tier": "raw"
+ },
+ {
+  "name": "SVCB",
+  "code": 64,
+  "tier": "recommended"
+ },
+ {
+  "name": "ISDN",
+  "code": 20,
+  "tier": "raw"
+ },
+ {
+  "name": "SINK",
+  "code": 40,
+  "tier": "raw"
+ },
+ {
+  "name": "OPENPGPKEY",
+  "code": 61,
+  "tier": "specific"
+ },
+ {
+  "name": "NSEC",
+  "code": 47,
+  "tier": "raw"
+ },
+ {
+  "name": "HINFO",
+  "code": 13,
+  "tier": "specific"
+ },
+ {
+  "name": "APL",
+  "code": 42,
+  "tier": "raw"
+ },
+ {
+  "name": "A6",
+  "code": 38,
+  "tier": "raw"
+ },
+ {
+  "name": "HHIT",
+  "code": 67,
+  "tier": "raw"
+ },
+ {
+  "name": "DNAME",
+  "code": 39,
+  "tier": "specific"
+ },
+ {
+  "name": "TLSA",
+  "code": 52,
+  "tier": "specific"
+ },
+ {
+  "name": "BRID",
+  "code": 68,
+  "tier": "raw"
+ },
+ {
+  "name": "ZONEMD",
+  "code": 63,
+  "tier": "raw"
+ },
+ {
+  "name": "MG",
+  "code": 8,
+  "tier": "specific"
+ },
+ {
+  "name": "CSYNC",
+  "code": 62,
+  "tier": "raw"
+ },
+ {
+  "name": "NSAP-PTR",
+  "code": 23,
+  "tier": "raw"
+ },
+ {
+  "name": "HTTPS",
+  "code": 65,
+  "tier": "recommended"
+ },
+ {
+  "name": "L64",
+  "code": 106,
+  "tier": "raw"
+ },
+ {
+  "name": "GID",
+  "code": 102,
+  "tier": "raw"
+ },
+ {
+  "name": "TSIG",
+  "code": 250,
+  "tier": "special"
+ },
+ {
+  "name": "EUI64",
+  "code": 109,
+  "tier": "raw"
+ },
+ {
+  "name": "NID",
+  "code": 104,
+  "tier": "raw"
+ },
+ {
+  "name": "MAILB",
+  "code": 253,
+  "tier": "special"
+ },
+ {
+  "name": "UNECE",
+  "code": 69,
+  "tier": "raw"
+ },
+ {
+  "name": "RKEY",
+  "code": 57,
+  "tier": "raw"
+ },
+ {
+  "name": "SPF",
+  "code": 99,
+  "tier": "specific"
+ },
+ {
+  "name": "L32",
+  "code": 105,
+  "tier": "raw"
+ },
+ {
+  "name": "DSYNC",
+  "code": 66,
+  "tier": "raw"
+ },
+ {
+  "name": "TKEY",
+  "code": 249,
+  "tier": "special"
+ },
+ {
+  "name": "URI",
+  "code": 256,
+  "tier": "specific"
+ },
+ {
+  "name": "WALLET",
+  "code": 262,
+  "tier": "raw"
+ },
+ {
+  "name": "EUI48",
+  "code": 108,
+  "tier": "raw"
+ },
+ {
+  "name": "ANY",
+  "code": 255,
+  "tier": "special"
+ },
+ {
+  "name": "SSHFP",
+  "code": 44,
+  "tier": "specific"
+ },
+ {
+  "name": "CAA",
+  "code": 257,
+  "tier": "specific"
+ },
+ {
+  "name": "UNSPEC",
+  "code": 103,
+  "tier": "raw"
+ },
+ {
+  "name": "MAILA",
+  "code": 254,
+  "tier": "special"
+ },
+ {
+  "name": "AMTRELAY",
+  "code": 260,
+  "tier": "raw"
+ },
+ {
+  "name": "CLA",
+  "code": 263,
+  "tier": "raw"
+ },
+ {
+  "name": "TA",
+  "code": 32768,
+  "tier": "special"
+ },
+ {
+  "name": "ISO",
+  "code": 70,
+  "tier": "raw"
+ },
+ {
+  "name": "RESINFO",
+  "code": 261,
+  "tier": "specific"
+ },
+ {
+  "name": "UINFO",
+  "code": 100,
+  "tier": "raw"
+ },
+ {
+  "name": "AVC",
+  "code": 258,
+  "tier": "specific"
+ },
+ {
+  "name": "DOA",
+  "code": 259,
+  "tier": "raw"
+ },
+ {
+  "name": "IPN",
+  "code": 264,
+  "tier": "raw"
+ },
+ {
+  "name": "UID",
+  "code": 101,
+  "tier": "raw"
+ },
+ {
+  "name": "LP",
+  "code": 107,
+  "tier": "raw"
+ },
+ {
+  "name": "DLV",
+  "code": 32769,
+  "tier": "special"
+ },
+ {
+  "name": "AXFR",
+  "code": 252,
+  "tier": "special"
+ },
+ {
+  "name": "IXFR",
+  "code": 251,
+  "tier": "special"
+ }
+]

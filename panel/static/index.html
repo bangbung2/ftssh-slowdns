@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FT SSH SlowDNS Panel</title>
+<link rel="icon" href="static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">FT</span><div>
+    <div class="title">FT SSH SlowDNS</div>
+    <div class="subtitle" id="subtitle">tunnel DNS ke SSH port 22</div>
+  </div></div>
+  <div id="sessionBox" class="hidden">
+    <span id="who" class="dim"></span>
+    <button id="logoutBtn" class="btn ghost" type="button">Keluar</button>
+  </div>
+</header>
+
+<main>
+  <section id="loginView" class="card narrow">
+    <h1>Masuk panel</h1>
+    <form id="loginForm">
+      <label>Username<input id="loginUser" autocomplete="username" required></label>
+      <label>Password<input id="loginPass" type="password" autocomplete="current-password" required></label>
+      <p id="loginErr" class="error hidden"></p>
+      <button class="btn primary full" type="submit">Masuk</button>
+    </form>
+  </section>
+
+  <section id="appView" class="hidden">
+    <nav class="tabs" id="tabs">
+      <button data-tab="dash" class="tab active" type="button">Ringkasan</button>
+      <button data-tab="users" class="tab" type="button">Akun SSH</button>
+      <button data-tab="qtype" class="tab" type="button">QType</button>
+      <button data-tab="admins" class="tab admin-only" type="button">Admin</button>
+      <button data-tab="audit" class="tab admin-only" type="button">Audit</button>
+    </nav>
+    <p id="err" class="error hidden"></p>
+
+    <div id="tab-dash" class="tabpage">
+      <div class="grid" id="dashGrid"></div>
+      <div class="card">
+        <h2>Status tunnel</h2>
+        <pre id="tunnelInfo" class="mono">memuat…</pre>
+      </div>
+    </div>
+
+    <div id="tab-users" class="tabpage hidden">
+      <div class="card">
+        <h2>Buat akun SSH baru</h2>
+        <form id="createUserForm" class="formgrid">
+          <label>Username<input id="nuName" required placeholder="mis. budi" autocomplete="off"></label>
+          <label>Password (kosong = dibuatkan)<input id="nuPass" autocomplete="new-password"></label>
+          <label>Masa aktif (hari, 0 = selamanya)<input id="nuDays" type="number" min="0" max="3650" value="30"></label>
+          <label id="nuOwnerWrap">Pemilik (reseller)<select id="nuOwner"></select></label>
+          <label class="wide">Catatan<input id="nuNote" placeholder="opsional"></label>
+          <button class="btn primary" type="submit">Buat akun SSH</button>
+        </form>
+        <p class="dim small">Akun dibuat sebagai user Linux untuk SSH di port 22 (shell nologin, khusus forward/tunnel). Password hanya ditampilkan di panel ini &amp; konfigurasi akun.</p>
+      </div>
+      <div class="card">
+        <h2>Akun SSH</h2>
+        <div id="usersList" class="dim">memuat…</div>
+      </div>
+    </div>
+
+    <div id="tab-qtype" class="tabpage hidden">
+      <div class="card">
+        <h2>Pilihan QType tunnel</h2>
+        <p class="dim">Server hanya menjawab QType yang dicentang di sini. <b>Default QType</b> adalah yang terpilih saat akun/user membuka APK/client. Tier <i>raw</i> berfungsi penuh bila client menunjuk resolver langsung ke IP server; tier <i>special</i> (AXFR/IXFR/ANY/dll) dibalas sebagai frame tunnel generik, bukan transfer zona.</p>
+        <label class="inline">Default QType
+          <select id="defaultQtype"></select>
+        </label>
+        <div id="qtypeGroups"></div>
+        <div class="row">
+          <button id="saveQtype" class="btn primary" type="button">Simpan &amp; restart tunnel</button>
+          <button id="allowRecommended" class="btn" type="button">Centang hanya yang direkomendasikan</button>
+          <button id="allowAll" class="btn" type="button">Centang semua (97)</button>
+        </div>
+        <p id="qtypeMsg" class="dim small"></p>
+      </div>
+    </div>
+
+    <div id="tab-admins" class="tabpage hidden">
+      <div class="card">
+        <h2>Admin &amp; reseller</h2>
+        <form id="adminForm" class="formgrid">
+          <label>Username<input id="adName" required autocomplete="off"></label>
+          <label>Password<input id="adPass" type="password" autocomplete="new-password"></label>
+          <label>Role<select id="adRole"><option value="admin">admin</option><option value="reseller">reseller</option></select></label>
+          <label>Jatah akun reseller (0 = tak terbatas)<input id="adMax" type="number" min="0" value="0"></label>
+          <label class="check"><input id="adDisabled" type="checkbox"> nonaktifkan</label>
+          <button class="btn primary" type="submit">Simpan admin</button>
+        </form>
+        <div id="adminsList" class="dim">memuat…</div>
+      </div>
+    </div>
+
+    <div id="tab-audit" class="tabpage hidden">
+      <div class="card"><h2>Audit</h2><div id="auditList" class="dim">memuat…</div></div>
+    </div>
+  </section>
+</main>
+<script src="static/app.js"></script>
+</body>
+</html>

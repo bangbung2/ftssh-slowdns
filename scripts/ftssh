@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Perintah pengelolaan FT SSH SlowDNS.
+set -euo pipefail
+LIB=/usr/local/lib/ftssh
+ETC=/etc/ftssh
+PANEL="$LIB/panel/ftssh_panel.py"
+CERT="$ETC/panel-tls/cert.pem"
+
+die() { echo "Gagal: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "jalankan sebagai root"
+conf() { python3 -c 'import json,sys;print(json.load(open("/etc/ftssh/config.json")).get(sys.argv[1],""))' "$1"; }
+conf_list() { python3 -c 'import json,sys;print(",".join(json.load(open("/etc/ftssh/config.json")).get(sys.argv[1],[])))' "$1"; }
+
+# Panel & DB dimiliki user ftssh; jalankan sebagai ftssh agar kepemilikan
+# file wal DB konsisten.
+as_ftssh() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u ftssh -- env FTSSH_ETC="$ETC" "$@"
+  else
+    sudo -u ftssh env FTSSH_ETC="$ETC" "$@"
+  fi
+}
+panel_py() { as_ftssh python3 -B "$PANEL" "$@"; }
+
+status() {
+  echo "FT SSH SlowDNS $(conf version)  panel https://$(conf domain)/"
+  echo "  domain=$(conf domain) ns=$(conf ns_domain) ssh_target=127.0.0.1:$(conf ssh_port) default_qtype=$(conf default_qtype)"
+  echo "  allowed_qtypes=$(conf_list allowed_qtypes)"
+  for s in ftssh-server ftssh-panel ssh; do
+    printf '  %-14s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
+  done
+  { ss -Hlntp 2>/dev/null; ss -Hlnup 2>/dev/null; } | grep -E ':(53|22|443)([[:space:]]|$)' | sed 's/^/  /' || true
+  if [ -f "$CERT" ]; then openssl x509 -in "$CERT" -noout -issuer -enddate 2>/dev/null | sed 's/^/  /'; fi
+  if [ -f /run/ftssh/status.json ]; then echo "  tunnel status: /run/ftssh/status.json"; fi
+}
+
+case "${1:-help}" in
+  status) status ;;
+  restart)
+    systemctl restart ftssh-server ftssh-panel
+    status ;;
+  log) journalctl -n 80 --no-pager -u ftssh-server -u ftssh-panel ;;
+  password)
+    name=${2:-admin}
+    pw=$(python3 -c 'import secrets;print(secrets.token_urlsafe(16).replace("-","x").replace("_","y"))')
+    printf '%s\n' "$pw" | panel_py set-admin "$name" >/dev/null
+    echo "Username: $name"; echo "Password: $pw" ;;
+  qtypes)
+    python3 - "$ETC/qtypes.json" <<'P'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+for r in rows:
+    print(f"{r['name']:<12} {r['code']:<6} {r['tier']}")
+P
+    ;;
+  qtype)
+    [ -n "${2:-}" ] || die "pakai: ftssh qtype NAMA   (contoh: ftssh qtype TXT)"
+    # Mengubah default QType lewat App panel (menulis DB settings,
+    # config.json, server.conf, lalu me-restart ftssh-server lewat sudo).
+    as_ftssh python3 - "$2" <<'P'
+import os, sys
+sys.path.insert(0, "/usr/local/lib/ftssh/panel")
+os.environ.setdefault("FTSSH_ETC", "/etc/ftssh")
+import ftssh_panel as p
+p.init_db()
+conf = p.load_conf()
+app = p.App(conf)
+row = p.db().execute("SELECT * FROM admins WHERE role='admin' ORDER BY username LIMIT 1").fetchone()
+if not row:
+    raise SystemExit("belum ada admin panel")
+settings = app.get_settings()
+allowed = list(settings["allowed_qtypes"])
+want = sys.argv[1].upper()
+if want not in app.qmap:
+    raise SystemExit(f"QType tidak dikenal: {want}")
+if want not in allowed:
+    allowed.append(want)
+app.update_settings(row, {"allowed_qtypes": allowed, "default_qtype": want})
+print(f"default_qtype={want} allowed={','.join(app.get_settings()['allowed_qtypes'])}")
+P
+    ;;
+  cert)
+    d=$(conf domain)
+    command -v certbot >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null && echo "certbot terpasang"; }
+    certbot certonly --standalone --non-interactive --agree-tos \
+      --register-unsafely-without-email --preferred-challenges http \
+      --http-01-address 127.0.0.1 --http-01-port 8080 \
+      --keep-until-expiring --cert-name "$d" -d "$d"
+    install -d -m 750 -o ftssh -g ftssh "$ETC/panel-tls"
+    install -m 644 "/etc/letsencrypt/live/$d/fullchain.pem" "$CERT"
+    install -m 600 -o ftssh -g ftssh "/etc/letsencrypt/live/$d/privkey.pem" "$ETC/panel-tls/key.pem"
+    systemctl restart ftssh-panel
+    echo "Sertifikat Let's Encrypt untuk $d aktif di panel." ;;
+  backup)
+    f=${2:-/root/ftssh-backup-$(date +%Y%m%d-%H%M%S).db}
+    [ ! -e "$f" ] || die "$f sudah ada"
+    panel_py backup "$f"
+    chown root:root "$f" 2>/dev/null || true
+    chmod 600 "$f"
+    echo "Backup tersimpan: $f (db saja; config ada di $ETC/config.json)" ;;
+  restore)
+    f=${2:-}; [ -f "$f" ] || die "pakai: ftssh restore FILE"
+    python3 - "$f" <<'P' || die "file backup tidak valid"
+import sqlite3, sys
+c = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+c.execute("SELECT username,ssh_password FROM users"); c.execute("SELECT pw FROM admins")
+P
+    panel_py backup "/root/ftssh-sebelum-restore-$(date +%s).db" >/dev/null 2>&1 || true
+    systemctl stop ftssh-panel
+    rm -f "$ETC"/ftssh.db-wal "$ETC"/ftssh.db-shm
+    install -m 600 -o ftssh -g ftssh "$f" "$ETC/ftssh.db"
+    systemctl start ftssh-panel
+    echo "Restore selesai. Catatan: user Linux SSH tidak dibuat ulang oleh restore ini." ;;
+  uninstall)
+    if [ "${2:-}" != "--yes" ]; then
+      read -rp "Hapus FT SSH SlowDNS dari server? Ketik HAPUS: " a </dev/tty
+      [ "$a" = HAPUS ] || die "dibatalkan"
+    fi
+    systemctl disable --now ftssh-server ftssh-panel 2>/dev/null || true
+    rm -f /etc/systemd/system/ftssh-server.service /etc/systemd/system/ftssh-panel.service \
+          /etc/sudoers.d/ftssh-usermgr /usr/local/bin/ftssh /usr/local/bin/ftssh-client \
+          /etc/ssh/sshd_config.d/99-ftssh.conf
+    rm -rf "$LIB" "$ETC"
+    userdel ftssh 2>/dev/null || true
+    systemctl daemon-reload
+    echo "Terhapus. Akun SSH Linux yang dibuat panel TIDAK dihapus (hapus manual bila perlu)." ;;
+  *)
+    cat <<'H'
+ftssh status                status service, port, QType, sertifikat
+ftssh restart               restart tunnel + panel
+ftssh log                   log terbaru
+ftssh password [NAMA]       buat/reset password admin panel
+ftssh qtypes                daftar 97 QType yang didukung
+ftssh qtype NAMA            set default QType (mis. TXT, MX, NULL)
+ftssh cert                  ambil sertifikat Let's Encrypt untuk panel
+ftssh backup [FILE]         backup database akun
+ftssh restore FILE          pulihkan database akun
+ftssh uninstall [--yes]     hapus dari server
+H
+    ;;
+esac

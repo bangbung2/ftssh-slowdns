@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Helper ber-privilege untuk panel FT SSH (dijalankan via sudoers).
+
+Panel (user `ftssh`) hanya boleh menjalankan file ini sebagai root:
+    ftssh ALL=(root) NOPASSWD: /usr/local/lib/ftssh/usermgr
+
+Password selalu lewat stdin, tidak pernah sebagai argumen. Helper
+memvalidasi ulang username & password dan menolak username sistem.
+Perintah:
+  create USER        (stdin: password)  useradd + shell nologin + chpasswd
+  password USER      (stdin: password)  ganti password SSH
+  expiry USER DATE   (DATE=YYYY-MM-DD | never)
+  lock USER          kunci password + putuskan sesi user + shell nologin
+  unlock USER        buka kunci (shell tetap nologin: akun forward-only)
+  remove USER        pkill + userdel -r
+  exists USER        sukses bila user ada
+"""
+import pwd
+import re
+import subprocess
+import sys
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,23}$")
+RESERVED = {
+    "root", "admin", "administrator", "ubuntu", "debian", "ec2-user",
+    "ftssh", "www-data", "nobody", "nogroup", "daemon", "bin", "sys",
+    "sshd", "systemd-network", "systemd-resolve", "messagebus", "polkitd",
+    "haproxy", "xray", "noobzvpns",
+}
+NOLOGIN = "/usr/sbin/nologin"
+
+
+def die(msg):
+    print(f"usermgr: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def check_user(name, allow_reserved_exists=False):
+    if not NAME_RE.match(name or ""):
+        die("username tidak valid")
+    if name in RESERVED:
+        die("username cadangan sistem")
+    return name
+
+
+def run(argv, inp=None):
+    r = subprocess.run(argv, input=inp, text=True,
+                       capture_output=True, timeout=60)
+    if r.returncode != 0:
+        die((r.stderr or r.stdout or "perintah gagal").strip().splitlines()[-1])
+    return r
+
+
+def read_password():
+    pw = sys.stdin.read().strip()
+    if not pw or len(pw) > 128 or ":" in pw or "\n" in pw:
+        die("password tidak valid")
+    return pw
+
+
+def exists(name):
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def pkill_user(name):
+    # Beri proses user waktu benar-benar mati sebelum userdel; sshd dari
+    # sesi tunnel yang putus mendadak sering masih hidup sesaat setelah TERM.
+    import time
+    for sig in ("-TERM", "-KILL"):
+        subprocess.run(["pkill", sig, "-u", name],
+                       capture_output=True, timeout=15)
+        for _ in range(20):
+            r = subprocess.run(["pgrep", "-u", name],
+                               capture_output=True, timeout=15)
+            if r.returncode != 0:
+                return
+            time.sleep(0.25)
+
+
+def main(argv):
+    if len(argv) < 2:
+        die("pakai: create|password|expiry|lock|unlock|remove|exists ...")
+    cmd = argv[1]
+    if cmd == "exists":
+        return 0 if exists(check_user(argv[2])) else 1
+    if cmd == "create":
+        user = check_user(argv[2])
+        if exists(user):
+            die("user sudah ada")
+        pw = read_password()
+        # Tanpa -m: akun forward-only tidak butuh home directory.
+        run(["useradd", "-s", NOLOGIN, "-c", "FTSSH account", user])
+        try:
+            run(["chpasswd"], f"{user}:{pw}\n")
+        except SystemExit:
+            run(["userdel", "-r", user], )
+            raise
+        return 0
+    if cmd == "password":
+        user = check_user(argv[2])
+        if not exists(user):
+            die("user tidak ada")
+        pw = read_password()
+        run(["chpasswd"], f"{user}:{pw}\n")
+        return 0
+    if cmd == "expiry":
+        user = check_user(argv[2])
+        date = argv[3]
+        if date == "never":
+            run(["chage", "-E", "-1", user])
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            run(["chage", "-E", date, user])
+        else:
+            die("tanggal tidak valid")
+        return 0
+    if cmd == "lock":
+        user = check_user(argv[2])
+        if not exists(user):
+            die("user tidak ada")
+        pkill_user(user)
+        run(["usermod", "-L", "-s", NOLOGIN, user])
+        return 0
+    if cmd == "unlock":
+        user = check_user(argv[2])
+        if not exists(user):
+            die("user tidak ada")
+        run(["usermod", "-U", "-s", NOLOGIN, user])
+        return 0
+    if cmd == "remove":
+        user = check_user(argv[2])
+        if not exists(user):
+            return 0
+        pkill_user(user)
+        run(["userdel", "-r", user])
+        return 0
+    die(f"perintah tidak dikenal: {cmd}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
