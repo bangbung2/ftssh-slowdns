@@ -108,13 +108,24 @@ P
     command -v certbot >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null && echo "certbot terpasang"; }
     certbot certonly --standalone --non-interactive --agree-tos \
       --register-unsafely-without-email --preferred-challenges http \
-      --http-01-address 127.0.0.1 --http-01-port 8080 \
       --keep-until-expiring --cert-name "$d" -d "$d"
     install -d -m 750 -o ftssh -g ftssh "$ETC/panel-tls"
     install -m 644 "/etc/letsencrypt/live/$d/fullchain.pem" "$CERT"
     install -m 600 -o ftssh -g ftssh "/etc/letsencrypt/live/$d/privkey.pem" "$ETC/panel-tls/key.pem"
     systemctl restart ftssh-panel
-    echo "Sertifikat Let's Encrypt untuk $d aktif di panel." ;;
+    # Hook renewal: certbot otomatis memasang cert baru ke panel tiap perpanjangan.
+    install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+    cat > /etc/letsencrypt/renewal-hooks/deploy/ftssh-panel.sh <<'EOS'
+#!/bin/sh
+d=$(python3 -c 'import json;print(json.load(open("/etc/ftssh/config.json"))["domain"])')
+install -m 644 "/etc/letsencrypt/live/$d/fullchain.pem" /etc/ftssh/panel-tls/cert.pem
+install -m 600 "/etc/letsencrypt/live/$d/privkey.pem" /etc/ftssh/panel-tls/key.pem
+chown ftssh:ftssh /etc/ftssh/panel-tls/cert.pem /etc/ftssh/panel-tls/key.pem 2>/dev/null || true
+systemctl restart ftssh-panel 2>/dev/null || true
+EOS
+    chmod +x /etc/letsencrypt/renewal-hooks/deploy/ftssh-panel.sh
+    systemctl enable --now certbot.timer 2>/dev/null || true
+    echo "Sertifikat Let's Encrypt untuk $d aktif di panel. Renewal otomatis aktif." ;;
   backup)
     f=${2:-/root/ftssh-backup-$(date +%Y%m%d-%H%M%S).db}
     [ ! -e "$f" ] || die "$f sudah ada"
