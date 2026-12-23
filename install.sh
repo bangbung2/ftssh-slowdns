@@ -3,7 +3,8 @@
 # Tunnel DNS (UDP 53) -> OpenSSH lokal port 22, plus panel akun SSH & pilihan QType.
 #   bash install.sh [--domain vpn.contoh.com] [--ns ns-vpn.contoh.com]
 #                   [--admin admin] [--ssh-port 22] [--qtype TXT] [--panel-port 443]
-#                   [--letsencrypt]
+#                   [--mode both] [--letsencrypt]
+# Mode: ssh = tunnel ke SSH saja, vpn = TUN (VPN penuh), both = keduanya.
 # Menjalankan installer lagi berfungsi sebagai update (akun & login tetap).
 set -Eeuo pipefail
 
@@ -19,7 +20,7 @@ die() { printf 'Gagal: %s\n' "$*" >&2; exit 1; }
 trap 'echo "Instalasi berhenti di baris $LINENO. Aman untuk dijalankan ulang." >&2' ERR
 
 DOMAIN=${DOMAIN:-} NS_DOMAIN=${NS_DOMAIN:-} ADMIN=${ADMIN:-admin}
-SSH_PORT=${SSH_PORT:-22} QTYPE=${QTYPE:-TXT} PANEL_PORT=${PANEL_PORT:-443}
+SSH_PORT=${SSH_PORT:-22} QTYPE=${QTYPE:-TXT} PANEL_PORT=${PANEL_PORT:-443} MODE=${MODE:-}
 LETSENCRYPT=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     --ssh-port) SSH_PORT=${2:?}; shift 2 ;;
     --qtype) QTYPE=${2:?}; shift 2 ;;
     --panel-port) PANEL_PORT=${2:?}; shift 2 ;;
+    --mode) MODE=${2:?}; shift 2 ;;
     --letsencrypt) LETSENCRYPT=1; shift ;;
     *) die "opsi tidak dikenal: $1" ;;
   esac
@@ -45,6 +47,7 @@ esac
 [[ $SSH_PORT =~ ^[0-9]+$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ] || die "ssh-port tidak valid"
 [[ $PANEL_PORT =~ ^[0-9]+$ ]] && [ "$PANEL_PORT" -ge 100 ] || die "panel-port tidak valid"
 QTYPE=$(printf '%s' "$QTYPE" | tr '[:lower:]' '[:upper:]')
+MODE=${MODE,,}
 
 old() { [ ! -f "$ETC/config.json" ] || python3 -c 'import json,sys;print(json.load(open("/etc/ftssh/config.json")).get(sys.argv[1],""))' "$1"; }
 [ -n "$DOMAIN" ] || DOMAIN=$(old domain)
@@ -74,9 +77,12 @@ fi
 
 say "Memasang paket"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+[ -n "$MODE" ] || MODE=$(old mode)
+[ -n "$MODE" ] || MODE=both
+case "$MODE" in ssh|vpn|both) ;; *) die "mode harus ssh, vpn, atau both" ;; esac
 apt-get -o DPkg::Lock::Timeout=300 update -qq
 apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends \
-  openssh-server sudo python3 openssl curl ca-certificates iproute2 procps passwd >/dev/null </dev/null
+  openssh-server sudo python3 openssl curl ca-certificates iproute2 procps passwd iptables >/dev/null </dev/null
 [ "$LETSENCRYPT" = 1 ] && apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends certbot >/dev/null </dev/null || true
 
 RES=$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)
@@ -116,7 +122,8 @@ install -m 644 "$SRC/qtypes.json" "$ETC/qtypes.json"
 install -m 755 "$SRC/scripts/ftssh" /usr/local/bin/ftssh
 install -m 755 "$SRC/scripts/usermgr" "$LIB/usermgr"
 install -m 755 "$SRC/scripts/run-server.sh" "$LIB/run-server.sh"
-install -m 644 "$SRC"/templates/ftssh-server.service "$SRC"/templates/ftssh-panel.service /etc/systemd/system/
+install -m 755 "$SRC/scripts/tun-setup.sh" "$LIB/tun-setup.sh"
+install -m 644 "$SRC"/templates/ftssh-server.service "$SRC"/templates/ftssh-panel.service "$SRC"/templates/ftssh-tun.service /etc/systemd/system/
 install -m 440 "$SRC/templates/ftssh-sudoers" /etc/sudoers.d/ftssh-usermgr
 visudo -cf /etc/sudoers.d/ftssh-usermgr >/dev/null || die "sudoers tidak valid"
 
@@ -126,9 +133,10 @@ printf 'Port %s\n' "$SSH_PORT" > /etc/ssh/sshd_config.d/99-ftssh.conf
 systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
 
 OLD_ALLOWED=$(old allowed_qtypes | tr -d "[]'" | tr ',' ' ')
-export DOMAIN NS_DOMAIN LISTEN_IP PUBLIC_IP SSH_PORT PANEL_PORT QTYPE RELEASE OLD_ALLOWED
+OLD_TOKEN=$(old tunnel_token)
+export DOMAIN NS_DOMAIN LISTEN_IP PUBLIC_IP SSH_PORT PANEL_PORT QTYPE RELEASE OLD_ALLOWED OLD_TOKEN MODE
 (umask 077; python3 - <<'P'
-import json, os
+import json, os, secrets
 e = os.environ
 qtypes = json.load(open("/usr/local/lib/ftssh/qtypes.json"))
 names = {q["name"].upper(): q["name"] for q in qtypes}
@@ -139,6 +147,9 @@ for n in (e.get("OLD_ALLOWED", "").split() or recommended):
         allowed.append(names[n.upper()])
 if e["QTYPE"] not in allowed:
     allowed.append(e["QTYPE"])
+token = (e.get("OLD_TOKEN", "") or "").strip().lower()
+if not token and e.get("MODE") in ("vpn", "both"):
+    token = secrets.token_hex(16)
 json.dump({
     "domain": e["DOMAIN"], "ns_domain": e["NS_DOMAIN"],
     "listen_ip": e["LISTEN_IP"], "public_ip": e["PUBLIC_IP"],
@@ -148,6 +159,7 @@ json.dump({
     "panel_key": "/etc/ftssh/panel-tls/key.pem",
     "status_file": "/run/ftssh/status.json",
     "usermgr": "/usr/local/lib/ftssh/usermgr",
+    "mode": e["MODE"], "tunnel_token": token,
     "default_qtype": e["QTYPE"], "allowed_qtypes": allowed,
     "version": e["RELEASE"],
 }, open("/etc/ftssh/config.json", "w"), indent=1)
@@ -155,6 +167,8 @@ lines = [
     f"FTSSH_DOMAIN={e['DOMAIN']}",
     f"FTSSH_NS_DOMAIN={e['NS_DOMAIN']}",
     f"FTSSH_SSH_PORT={e['SSH_PORT']}",
+    "FTSSH_MODES=" + e["MODE"],
+    "FTSSH_TUNNEL_TOKEN=" + token,
     "FTSSH_ALLOWED_QTYPES=" + ",".join(allowed),
     f"FTSSH_DEFAULT_QTYPE={e['QTYPE']}",
     "FTSSH_STATUS_FILE=/run/ftssh/status.json",
@@ -180,6 +194,10 @@ fi
 
 say "Menjalankan service"
 systemctl daemon-reload
+if [ "$MODE" != ssh ]; then
+  systemctl enable -q ftssh-tun || true
+  systemctl restart ftssh-tun || warn "setup TUN gagal; mode VPN tidak akan berfungsi sampai teratasi (periksa: journalctl -u ftssh-tun)"
+fi
 systemctl enable -q ftssh-server ftssh-panel
 systemctl restart ftssh-server ftssh-panel
 for s in ftssh-server ftssh-panel; do
@@ -207,6 +225,8 @@ if [ -n "$NEWPW" ]; then echo "Username: $ADMIN"; echo "Password: $NEWPW   (dita
 echo "Tunnel   : UDP 53 domain NS $NS_DOMAIN -> $DOMAIN (DNS only, tanpa proxy)"
 echo "SSH VPS  : port $SSH_PORT (target tunnel di 127.0.0.1:$SSH_PORT)"
 echo "QType    : default $QTYPE (ganti di panel atau: ftssh qtype MX)"
-echo "Client   : ftssh-client -server $PUBLIC_IP:53 -domain $NS_DOMAIN -qtype $QTYPE -listen 127.0.0.1:2222"
+echo "Mode     : $MODE (APK: mode VPN langsung; token wajib bila terisi)"
+TOKEN_OUT=$(old tunnel_token); [ -n "$TOKEN_OUT" ] && echo "Token    : $TOKEN_OUT   (salin ke APK; rotasi: ftssh token rotasi)"
+echo "Client   : ftssh-client -server $PUBLIC_IP:53 -domain $NS_DOMAIN -qtype $QTYPE -listen 127.0.0.1:2222${TOKEN_OUT:+ -token $TOKEN_OUT}"
 echo "           lalu: ssh -N -p 2222 USERNAME@127.0.0.1"
 echo "Bantuan  : ftssh help"

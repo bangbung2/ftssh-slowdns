@@ -98,6 +98,8 @@ async function loadDash() {
     card('Domain NS', settings.ns_domain) +
     card('SSH target', '127.0.0.1:' + settings.ssh_port) +
     card('Default QType', settings.default_qtype) +
+    card('Mode server', settings.mode || 'ssh') +
+    card('Token tunnel', settings.tunnel_token ? 'terpasang' : 'kosong') +
     card('QType diizinkan', settings.allowed_qtypes.length + ' dari ' + qtypes.length) +
     card('Akun SSH aktif', o.users_active + ' / ' + o.users_total) +
     card('ftssh-server', svc['ftssh-server'] || '-') +
@@ -206,6 +208,8 @@ function buildQtypeUI() {
 }
 function applySettingsToQtypeUI() {
   if (!settings) return;
+  $('serverMode').textContent = settings.mode || 'ssh';
+  $('tunnelToken').value = settings.tunnel_token || '';
   $('defaultQtype').value = settings.default_qtype;
   const allowed = new Set(settings.allowed_qtypes);
   document.querySelectorAll('.qcheck').forEach(c => { c.checked = allowed.has(c.value); });
@@ -227,9 +231,27 @@ $('saveQtype').addEventListener('click', async () => {
   const allowed = Array.from(document.querySelectorAll('.qcheck:checked')).map(c => c.value);
   try {
     settings = await api('settings', {method: 'POST', body: {
-      allowed_qtypes: allowed, default_qtype: $('defaultQtype').value}});
+      allowed_qtypes: allowed, default_qtype: $('defaultQtype').value,
+      tunnel_token: $('tunnelToken').value.trim()}});
     applySettingsToQtypeUI();
     $('subtitle').textContent = settings.domain + ' · SSH :22 · default ' + settings.default_qtype;
+    await loadDash();
+  } catch (e) { showErr(e.message); }
+});
+
+$('copyToken').addEventListener('click', async () => {
+  const v = $('tunnelToken').value;
+  if (!v) { alert('Token kosong.'); return; }
+  await copyText(v);
+  alert('Token tersalin.');
+});
+$('rotateToken').addEventListener('click', async () => {
+  if (!confirm('Rotasi token tunnel? Client lama (termasuk APK yang belum diupdate) akan terputus dan harus memakai token baru.')) return;
+  showErr('');
+  try {
+    settings = await api('settings', {method: 'POST', body: {rotate_token: true}});
+    applySettingsToQtypeUI();
+    alert('Token baru:\n' + settings.tunnel_token);
     await loadDash();
   } catch (e) { showErr(e.message); }
 });

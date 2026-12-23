@@ -30,13 +30,21 @@ var b32hex = base32.HexEncoding.WithPadding(base32.NoPadding)
 
 // Config konfigurasi client.
 type Config struct {
-	Server  string // resolver tunnel, mis. "85.209.231.98:53"
-	Domain  string // domain NS, mis. ns-ft98.1bin.ccwu.cc
-	QType   uint16 // QType pilihan (lihat katalog qtype)
-	Listen  string // listener TCP lokal, mis. 127.0.0.1:2222
-	Timeout time.Duration
-	Retry   int
-	Logger  io.Writer
+	Server string // DNS resolver tunnel, mis. "85.209.231.98:53"
+	Domain string // domain NS, mis. ns-ft98.1bin.ccwu.cc
+	QType  uint16 // QType pilihan (lihat katalog qtype)
+	Listen string // listener TCP lokal (mode ssh), mis. 127.0.0.1:2222
+	Mode   string // "ssh" (bawaan) | "vpn" (paket IP via PacketIn/PacketOut)
+	Token  string // token tunnel dari panel (kosong = tanpa token)
+	// Mode VPN: PacketIn memasok paket IP dari perangkat TUN lokal,
+	// PacketOut menerima paket IP balasan untuk ditulis ke TUN lokal.
+	// OnAssigned dipanggil dengan IP virtual sesi setelah SYN VPN.
+	PacketIn   <-chan []byte
+	PacketOut  chan<- []byte
+	OnAssigned func(ip string)
+	Timeout    time.Duration
+	Retry      int
+	Logger     io.Writer
 }
 
 // Client menjalankan listener lokal.
@@ -105,6 +113,15 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	c.udp = udp
 	defer udp.Close()
+
+	if c.cfg.Mode == "vpn" {
+		if c.cfg.PacketIn == nil || c.cfg.PacketOut == nil {
+			return fmt.Errorf("mode vpn butuh PacketIn/PacketOut (pakai APK, atau sediakan perangkat TUN lokal)")
+		}
+		c.logf("mode VPN -> tunnel DNS %s domain=%s qtype=%s",
+			c.cfg.Server, c.cfg.Domain, qtypeName(c.cfg.QType))
+		return c.handlePacketSession(ctx)
+	}
 
 	ln, err := net.Listen("tcp", c.cfg.Listen)
 	if err != nil {
@@ -301,27 +318,87 @@ func randUint16() uint16 {
 
 func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 	defer local.Close()
-	sid := randomSID()
-	c.logf("sesi lokal sid=%s dari %s", sid, local.RemoteAddr())
-
-	queue := &byteQueue{}
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := local.Read(buf)
-			if n > 0 {
-				queue.append(append([]byte(nil), buf[:n]...))
-			}
-			if err != nil {
-				if err != io.EOF {
-					queue.setEOF(err)
-				} else {
-					queue.setEOF(nil)
+	c.logf("sesi lokal dari %s", local.RemoteAddr())
+	produce := func(queue *byteQueue) {
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, err := local.Read(buf)
+				if n > 0 {
+					queue.append(append([]byte(nil), buf[:n]...))
 				}
-				return
+				if err != nil {
+					if err != io.EOF {
+						queue.setEOF(err)
+					} else {
+						queue.setEOF(nil)
+					}
+					return
+				}
+			}
+		}()
+	}
+	deliver := func(b []byte) error {
+		_, err := local.Write(b)
+		return err
+	}
+	return c.handleStream(ctx, produce, deliver)
+}
+
+// handlePacketSession menjalankan satu sesi VPN: paket IP dari PacketIn
+// diserahkan ke tunnel, paket balasan disalurkan ke PacketOut.
+func (c *Client) handlePacketSession(ctx context.Context) error {
+	produce := func(queue *byteQueue) {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					queue.setEOF(ctx.Err())
+					return
+				case pkt, ok := <-c.cfg.PacketIn:
+					if !ok {
+						queue.setEOF(nil)
+						return
+					}
+					frame := make([]byte, 2+len(pkt))
+					frame[0] = byte(len(pkt) >> 8)
+					frame[1] = byte(len(pkt))
+					copy(frame[2:], pkt)
+					queue.append(frame)
+				}
+			}
+		}()
+	}
+	var reassembly []byte
+	deliver := func(b []byte) error {
+		reassembly = append(reassembly, b...)
+		for len(reassembly) >= 2 {
+			n := int(reassembly[0])<<8 | int(reassembly[1])
+			if len(reassembly) < 2+n {
+				break
+			}
+			pkt := append([]byte(nil), reassembly[2:2+n]...)
+			reassembly = reassembly[2+n:]
+			select {
+			case c.cfg.PacketOut <- pkt:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
-	}()
+		return nil
+	}
+	return c.handleStream(ctx, produce, deliver)
+}
+
+func (c *Client) handleStream(ctx context.Context, produce func(*byteQueue), deliver func([]byte) error) error {
+	sid := randomSID()
+	sidLabel := sid
+	if c.cfg.Token != "" {
+		sidLabel = sid + "-" + c.cfg.Token
+	}
+	c.logf("sesi tunnel sid=%s mode=%s", sid, modeOrSSH(c.cfg.Mode))
+	queue := &byteQueue{}
+	produce(queue)
 
 	var inflight []byte
 	var inflightSeq uint32
@@ -345,7 +422,12 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 		isFIN := false
 		switch {
 		case !synDone:
-			cmd, seq = codec.CmdSYN, 0
+			if c.cfg.Mode == "vpn" {
+				cmd = codec.CmdSYNVPN
+			} else {
+				cmd = codec.CmdSYN
+			}
+			seq = 0
 		case queue.isEOF() && queue.len() == 0 && inflight == nil && !finSent:
 			cmd, seq, isFIN = codec.CmdFIN, nextSeq, true
 		case inflight != nil:
@@ -358,7 +440,7 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 			cmd, seq = codec.CmdData, ackRecv // poll
 		}
 
-		fr, err := c.query(sid, seq, downAck, cmd, data)
+		fr, err := c.query(sidLabel, seq, downAck, cmd, data)
 		if err != nil {
 			return err
 		}
@@ -368,6 +450,9 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 		if !synDone {
 			synDone = true
 			c.logf("sid=%s tunnel tersambung (SYN ack)", sid)
+			if c.cfg.Mode == "vpn" && len(fr.Data) == 4 && c.cfg.OnAssigned != nil {
+				c.cfg.OnAssigned(net.IP(fr.Data).String())
+			}
 		}
 
 		// Proses ACK upstream.
@@ -386,7 +471,7 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 		// Proses data downstream (berurutan).
 		progressed := false
 		if fr.Seq != 0 && fr.Seq == downExpected && len(fr.Data) > 0 {
-			if _, werr := local.Write(fr.Data); werr != nil {
+			if werr := deliver(fr.Data); werr != nil {
 				return werr
 			}
 			downExpected++
@@ -396,7 +481,7 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 
 		if fr.Flags&codec.FlagEOF != 0 {
 			// Beritahu server sesi selesai (best effort, tanpa menunggu).
-			pkt := c.buildQuery(randUint16(), sid, ackRecv, downAck, codec.CmdRST, nil)
+			pkt := c.buildQuery(randUint16(), sidLabel, ackRecv, downAck, codec.CmdRST, nil)
 			c.udp.Write(pkt)
 			c.logf("sid=%s selesai (EOF dari server), total ack-down=%d", sid, downAck)
 			return nil
@@ -407,4 +492,11 @@ func (c *Client) handleConn(ctx context.Context, local net.Conn) error {
 		}
 	}
 	return fmt.Errorf("batas iterasi sesi tercapai")
+}
+
+func modeOrSSH(m string) string {
+	if m == "" {
+		return "ssh"
+	}
+	return m
 }

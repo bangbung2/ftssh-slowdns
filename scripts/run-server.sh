@@ -6,4 +6,6 @@ exec /usr/local/lib/ftssh/bin/ftssh-server \
   --domain "$FTSSH_NS_DOMAIN" \
   --target "127.0.0.1:${FTSSH_SSH_PORT:-22}" \
   --allowed-qtypes "$FTSSH_ALLOWED_QTYPES" \
+  --modes "${FTSSH_MODES:-ssh}" \
+  --tun-token "${FTSSH_TUNNEL_TOKEN:-}" \
   --status-file "${FTSSH_STATUS_FILE:-/run/ftssh/status.json}"

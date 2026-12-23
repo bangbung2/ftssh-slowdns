@@ -87,9 +87,18 @@ ssh -N -D 1080 -p 2222 USERNAME@127.0.0.1     # SOCKS5 lewat tunnel
 ftssh-client -list-qtypes                    # katalog 97 QType
 ```
 
-Android: bangun APK (lihat Pengembangan), isi server `IP_VPS:53`, domain NS,
-pilih QType, *Sambungkan*, lalu arahkan aplikasi SSH (JuiceSSH/ConnectBot/
-Termux) ke `127.0.0.1:2222`.
+Android (sejak 1.1.0): bangun APK (lihat Pengembangan), isi field
+**DNS Resolver Tunnel** (`IP_VPS:53`), domain NS, dan **Token Tunnel** dari
+panel. Pilih mode:
+
+- **VPN Langsung** (bawaan): semua aplikasi HP lewat tunnel — tidak perlu
+  aplikasi SSH lain. Izinkan VPN saat diminta sistem. Kolom "DNS di dalam
+  VPN" mengatur resolver untuk aplikasi (bawaan `1.1.1.1`).
+- **SSH Forward**: tunnel membuka `127.0.0.1:2222`; arahkan aplikasi SSH
+  (JuiceSSH/ConnectBot/Termux) ke sana seperti sebelumnya.
+
+Server mode `ssh|vpn|both` diatur di installer (`--mode both`, bawaan) dan
+token bisa dirotasi dari panel atau `ftssh token rotasi`.
 
 ## Perintah
 

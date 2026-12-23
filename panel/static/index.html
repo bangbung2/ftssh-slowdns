@@ -81,6 +81,13 @@
           <button id="allowAll" class="btn" type="button">Centang semua (97)</button>
         </div>
         <p id="qtypeMsg" class="dim small"></p>
+        <h3 style="margin-top:22px">Token tunnel (mode VPN)</h3>
+        <p class="dim small">Mode server: <b id="serverMode">-</b>. Semua client VPN/SSH wajib memakai token ini bila terisi. Salin ke kolom Token di APK; rotasi akan memutuskan sesi lama.</p>
+        <label style="max-width:520px">Token tunnel<input id="tunnelToken" type="password" autocomplete="off" placeholder="(kosong = tanpa token)"></label>
+        <div class="row">
+          <button id="copyToken" class="btn" type="button">Salin token</button>
+          <button id="rotateToken" class="btn danger" type="button">Rotasi token</button>
+        </div>
       </div>
     </div>
 

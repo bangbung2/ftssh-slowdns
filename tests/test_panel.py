@@ -223,6 +223,24 @@ class QTypeSettings(Base):
         with self.assertRaises(p.ApiError):
             self.app.update_settings(self.boss, {"allowed_qtypes": []})
 
+    def test_token_settings(self):
+        s = self.app.get_settings()
+        self.assertEqual(s["mode"], "ssh")
+        self.assertEqual(s["tunnel_token"], "")
+        out = self.app.update_settings(self.boss, {
+            "tunnel_token": "0123456789ABCDEF0123"})
+        self.assertEqual(out["tunnel_token"], "0123456789abcdef0123")
+        with self.assertRaises(p.ApiError):
+            self.app.update_settings(self.boss,
+                                     {"tunnel_token": "token-sembarangan!"})
+        out2 = self.app.update_settings(self.boss, {"rotate_token": True})
+        self.assertEqual(len(out2["tunnel_token"]), 32)
+        self.assertNotEqual(out2["tunnel_token"], out["tunnel_token"])
+        # reseller tidak boleh rotasi
+        with self.assertRaises(p.ApiError) as e:
+            self.app.update_settings(self.toko, {"rotate_token": True})
+        self.assertEqual(e.exception.status, 403)
+
     def test_dispatch_qtypes_endpoint(self):
         data = p.api_dispatch(self.app, self.boss, "GET", ["qtypes"], {}, "ip")
         self.assertEqual(len(data), 97)

@@ -9,18 +9,25 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
- * Client tunnel APK: satu listener TCP lokal (127.0.0.1:port) yang
- * stream-nya diteruskan lewat DNS ke SSH server (port 22) di VPS.
- * Protokol identik dengan server Go & client desktop (PROTOCOL.md):
- * query berisi data upstream + ack downstream, jawaban berisi frame
- * downstream sesuai QType pilihan pengguna.
+ * Client tunnel APK.
  *
- * Pemakaian: setelah tunnel tersambung, aplikasi SSH (JuiceSSH, ConnectBot,
- * Termux, dsb) diarahkan ke 127.0.0.1:<port lokal> — persis pola SlowDNS:
- *   ssh -N -p 2222 user@127.0.0.1         (terowongan SSH mentah)
- *   ssh -D 1080 -p 2222 user@127.0.0.1    (SOCKS5 lewat tunnel)
+ * Dua mode, protokol sama dengan server Go & client desktop (PROTOCOL.md):
+ * - "ssh": satu listener TCP lokal (127.0.0.1:port); stream diteruskan
+ *   lewat DNS ke SSH server (port 22) di VPS. Aplikasi SSH diarahkan ke
+ *   127.0.0.1:<port>.
+ * - "vpn": paket IP dari perangkat TUN lokal (VpnService) diteruskan
+ *   lewat DNS ke server, yang meneruskan ke internet lewat TUN+forwarding
+ *   di VPS. Semua aplikasi langsung lewat VPN — tanpa aplikasi lain.
+ *   Paket IP dibingkai [len:2 BE][paket] pada stream tunnel.
+ *   Jawaban SYN VPN membawa IP virtual sesi (4 byte) pada data frame,
+ *   dilaporkan lewat onAssignedIp.
+ *
+ * Bila token tunnel diisi, label sesi menjadi "sid-token"; server
+ * menolak sesi yang tokennya tidak cocok.
  */
 class TunnelClient(
     private val serverHostPort: String,
@@ -28,9 +35,17 @@ class TunnelClient(
     private val qtypeName: String,
     private val qtypeCode: Int,
     private val localPort: Int,
+    private val mode: String = "ssh",
+    private val token: String = "",
+    private val packetIn: BlockingQueue<ByteArray>? = null,
+    private val packetOut: BlockingQueue<ByteArray>? = null,
+    private val onAssignedIp: ((String) -> Unit)? = null,
+    private val protectSocket: ((DatagramSocket) -> Boolean)? = null,
     private val log: (String) -> Unit,
     private val onStatus: (String) -> Unit,
 ) {
+    private val isVpn: Boolean get() = mode == "vpn"
+
     @Volatile private var running = true
     private var serverSocket: ServerSocket? = null
     private var udp: DatagramSocket? = null
@@ -50,8 +65,25 @@ class TunnelClient(
         val addr = InetAddress.getByName(parts[0])
         val port = parts[1].toInt()
         val socket = DatagramSocket()
+        // Di mode VPN socket ini wajib bypass TUN, kalau tidak query
+        // tunnel akan berputar ke dalam tunnel sendiri.
+        val protectedOk = protectSocket?.invoke(socket) ?: true
+        if (isVpn && !protectedOk) {
+            log("peringatan: protect() socket gagal — query tunnel bisa loop ke TUN")
+        }
         socket.connect(addr, port)
         udp = socket
+
+        if (isVpn) {
+            val pin = packetIn
+            val pout = packetOut
+            require(pin != null && pout != null) { "mode vpn butuh antrian paket (PacketIn/PacketOut)" }
+            onStatus("VPN: menghubungi tunnel DNS $serverHostPort …")
+            log("mode VPN -> DNS $serverHostPort domain=$domain qtype=$qtypeName")
+            handlePacketSession(pin, pout)
+            onStatus("Berhenti")
+            return
+        }
 
         val listener = ServerSocket()
         listener.reuseAddress = true
@@ -109,11 +141,11 @@ class TunnelClient(
         return b.joinToString("") { "%02x".format(it) }
     }
 
-    private fun query(sid: String, seq: Long, ack: Long, cmd: Int, data: ByteArray): Frame {
+    private fun query(sidLabel: String, seq: Long, ack: Long, cmd: Int, data: ByteArray): Frame {
         var lastErr: Exception? = null
         repeat(5) {
             val id = random.nextInt(65536)
-            val pkt = DnsCodec.buildQuery(id, domain, qtypeCode, sid, seq, ack, cmd, data)
+            val pkt = DnsCodec.buildQuery(id, domain, qtypeCode, sidLabel, seq, ack, cmd, data)
             val sock = udp ?: throw IOException("socket UDP tertutup")
             sock.send(DatagramPacket(pkt, pkt.size))
             val deadline = System.currentTimeMillis() + 4000
@@ -146,24 +178,74 @@ class TunnelClient(
         throw IOException("timeout ke server tunnel (coba QType lain, mis. TXT/MX): ${lastErr?.message}")
     }
 
+    /** Mode SSH: producer membaca socket lokal, deliver menulis ke socket lokal. */
     private fun handleConn(local: Socket) {
-        val sid = randomSid()
-        val queue = ByteQueue()
-        Thread {
-            val buf = ByteArray(4096)
-            try {
-                while (true) {
-                    val n = local.getInputStream().read(buf)
-                    if (n < 0) break
-                    if (n > 0) queue.append(buf.copyOf(n))
+        val produce: (ByteQueue) -> Unit = { queue ->
+            Thread {
+                val buf = ByteArray(4096)
+                try {
+                    while (true) {
+                        val n = local.getInputStream().read(buf)
+                        if (n < 0) break
+                        if (n > 0) queue.append(buf.copyOf(n))
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    queue.eof = true
                 }
-            } catch (_: Exception) {
-            } finally {
-                queue.eof = true
-            }
-        }.apply { name = "ftssh-upstream-reader"; isDaemon = true }.start()
+            }.apply { name = "ftssh-upstream-reader"; isDaemon = true }.start()
+        }
+        val deliver: (ByteArray) -> Unit = { b ->
+            local.getOutputStream().write(b)
+            local.getOutputStream().flush()
+        }
+        handleStream(produce, deliver)
+    }
 
-        log("sesi lokal sid=$sid terhubung")
+    /** Mode VPN: producer membingkai paket IP dari TUN, deliver memecah frame ke TUN. */
+    private fun handlePacketSession(pin: BlockingQueue<ByteArray>, pout: BlockingQueue<ByteArray>) {
+        val produce: (ByteQueue) -> Unit = { queue ->
+            Thread {
+                try {
+                    while (running) {
+                        val pkt = pin.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                        val frame = ByteArray(2 + pkt.size)
+                        frame[0] = (pkt.size shr 8).toByte()
+                        frame[1] = pkt.size.toByte()
+                        pkt.copyInto(frame, 2)
+                        queue.append(frame)
+                    }
+                } catch (_: InterruptedException) {
+                } finally {
+                    queue.eof = true
+                }
+            }.apply { name = "ftssh-tun-reader"; isDaemon = true }.start()
+        }
+        var reassembly = ByteArray(0)
+        val deliver: (ByteArray) -> Unit = { b ->
+            reassembly += b
+            while (reassembly.size >= 2) {
+                val n = ((reassembly[0].toInt() and 0xFF) shl 8) or (reassembly[1].toInt() and 0xFF)
+                if (reassembly.size < 2 + n) break
+                val pkt = reassembly.copyOfRange(2, 2 + n)
+                reassembly = reassembly.copyOfRange(2 + n, reassembly.size)
+                try {
+                    pout.put(pkt)
+                } catch (e: InterruptedException) {
+                    throw IOException("antrian paket TUN terganggu")
+                }
+            }
+        }
+        handleStream(produce, deliver)
+    }
+
+    private fun handleStream(produce: (ByteQueue) -> Unit, deliver: (ByteArray) -> Unit) {
+        val sid = randomSid()
+        val sidLabel = if (token.isNotBlank()) "$sid-${token.trim().lowercase(Locale.ROOT)}" else sid
+        val queue = ByteQueue()
+        produce(queue)
+
+        log("sesi tunnel sid=$sid mode=$mode")
         var inflight: ByteArray? = null
         var inflightSeq = 0L
         var nextSeq = 1L
@@ -180,7 +262,10 @@ class TunnelClient(
             var data = ByteArray(0)
             var isFin = false
             when {
-                !synDone -> { cmd = DnsCodec.CMD_SYN; seq = 0 }
+                !synDone -> {
+                    cmd = if (isVpn) DnsCodec.CMD_SYNVPN else DnsCodec.CMD_SYN
+                    seq = 0
+                }
                 queue.eof && queue.available() == 0 && inflight == null && !finSent -> {
                     cmd = DnsCodec.CMD_FIN; seq = nextSeq; isFin = true
                 }
@@ -193,14 +278,21 @@ class TunnelClient(
                 else -> { cmd = DnsCodec.CMD_DATA; seq = ackRecv } // poll
             }
 
-            val frame = query(sid, seq, downAck, cmd, data)
+            val frame = query(sidLabel, seq, downAck, cmd, data)
             if (frame.flags and FrameCodec.FLAG_RST != 0) {
-                throw IOException("server menolak sesi (RST) — sesi mungkin kedaluwarsa, sambungkan ulang")
+                throw IOException("server menolak sesi (RST) — token salah atau sesi kedaluwarsa, sambungkan ulang")
             }
             if (!synDone) {
                 synDone = true
-                onStatus("Tunnel tersambung (QType $qtypeName) — SSH di 127.0.0.1:$localPort")
-                log("sid=$sid tunnel tersambung")
+                if (isVpn && frame.data.size == 4) {
+                    val ip = frame.data.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                    onStatus("VPN aktif — IP virtual $ip (QType $qtypeName)")
+                    log("sid=$sid tunnel VPN tersambung, IP=$ip")
+                    onAssignedIp?.invoke(ip)
+                } else {
+                    onStatus("Tunnel tersambung (QType $qtypeName) — SSH di 127.0.0.1:$localPort")
+                    log("sid=$sid tunnel tersambung")
+                }
             }
             val inf = inflight
             if (inf != null && frame.ack >= inflightSeq) {
@@ -215,8 +307,7 @@ class TunnelClient(
 
             var progressed = false
             if (frame.seq != 0L && frame.seq == downExpected && frame.data.isNotEmpty()) {
-                local.getOutputStream().write(frame.data)
-                local.getOutputStream().flush()
+                deliver(frame.data)
                 downExpected++
                 downAck = frame.seq
                 progressed = true
@@ -225,7 +316,7 @@ class TunnelClient(
             if (frame.flags and FrameCodec.FLAG_EOF != 0) {
                 try {
                     val pkt = DnsCodec.buildQuery(
-                        random.nextInt(65536), domain, qtypeCode, sid,
+                        random.nextInt(65536), domain, qtypeCode, sidLabel,
                         ackRecv, downAck, DnsCodec.CMD_RST, ByteArray(0))
                     udp?.send(DatagramPacket(pkt, pkt.size))
                 } catch (_: Exception) {}
@@ -237,7 +328,7 @@ class TunnelClient(
                 Thread.sleep(60)
             }
         }
-        throw IOException("batas iterasi sesi tercapai")
+        if (running) throw IOException("batas iterasi sesi tercapai")
     }
 
     companion object {

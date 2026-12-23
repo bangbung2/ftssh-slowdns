@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -30,6 +31,9 @@ class MainActivity : Activity() {
     private lateinit var spinnerQtype: Spinner
     private lateinit var etSshUser: EditText
     private lateinit var etSshPass: EditText
+    private lateinit var spinnerMode: Spinner
+    private lateinit var etToken: EditText
+    private lateinit var etInnerDns: EditText
     private lateinit var tvStatus: TextView
     private lateinit var tvLog: TextView
     private val handler = Handler(Looper.getMainLooper())
@@ -69,18 +73,44 @@ class MainActivity : Activity() {
         }
         root.addView(title)
         root.addView(TextView(this).apply {
-            text = "Tunnel DNS ke SSH port 22 di VPS. Setelah tersambung, " +
-                "arahkan aplikasi SSH ke 127.0.0.1:2222."
+            text = "Mode VPN langsung: semua aplikasi HP lewat tunnel DNS ke VPS — " +
+                "tanpa aplikasi SSH lain. Mode SSH Forward tetap tersedia untuk SSH manual."
             textSize = 13f
         })
 
-        root.addView(label("Server DNS tunnel (IP:53 VPS)"))
+        root.addView(label("Mode koneksi"))
+        spinnerMode = Spinner(this)
+        val modeItems = listOf(
+            "VPN Langsung — semua aplikasi lewat tunnel (disarankan)",
+            "SSH Forward — 127.0.0.1:2222 untuk aplikasi SSH")
+        spinnerMode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, modeItems)
+        if (pref("mode", "vpn") == "ssh") spinnerMode.setSelection(1)
+        root.addView(spinnerMode)
+
+        root.addView(label("DNS Resolver Tunnel (IP:Port)"))
         etServer = field("mis. 85.209.231.98:53", pref("server", "85.209.231.98:53"))
         root.addView(etServer)
+        root.addView(TextView(this).apply {
+            text = "Server VPS port 53 penerima query tunnel (IP VPS kamu). " +
+                "Ini field DNS resolver tunnel — bukan DNS untuk browsing."
+            textSize = 12f
+        })
 
         root.addView(label("Domain NS tunnel"))
         etDomain = field("mis. ns-ft98.1bin.ccwu.cc", pref("domain", "ns-ft98.1bin.ccwu.cc"))
         root.addView(etDomain)
+
+        root.addView(label("Token Tunnel (dari panel)"))
+        etToken = field("(bila server meminta token, salin dari panel)", pref("token", ""))
+        root.addView(etToken)
+
+        root.addView(label("DNS di dalam VPN (mode VPN)"))
+        etInnerDns = field("1.1.1.1", pref("innerdns", "1.1.1.1"))
+        root.addView(etInnerDns)
+        root.addView(TextView(this).apply {
+            text = "Dipakai HP untuk DNS aplikasi setelah VPN aktif. Kosongkan = 1.1.1.1."
+            textSize = 12f
+        })
 
         root.addView(label("QType (pilihan jenis query DNS)"))
         spinnerQtype = Spinner(this)
@@ -165,6 +195,8 @@ class MainActivity : Activity() {
 
     private fun selectedQtype() = QTypes.ALL[spinnerQtype.selectedItemPosition]
 
+    private fun selectedMode() = if (spinnerMode.selectedItemPosition == 1) "ssh" else "vpn"
+
     private fun savePrefs() {
         getSharedPreferences("ftssh", Context.MODE_PRIVATE).edit()
             .putString("server", etServer.text.toString().trim())
@@ -173,6 +205,9 @@ class MainActivity : Activity() {
             .putString("localport", etLocalPort.text.toString().trim())
             .putString("sshuser", etSshUser.text.toString().trim())
             .putString("sshpass", etSshPass.text.toString())
+            .putString("mode", selectedMode())
+            .putString("token", etToken.text.toString().trim())
+            .putString("innerdns", etInnerDns.text.toString().trim())
             .apply()
     }
 
@@ -191,19 +226,52 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
         }
         savePrefs()
+        if (selectedMode() == "vpn") {
+            val prep = VpnService.prepare(this)
+            if (prep != null) {
+                // Minta izin VPN dulu; setelah diberikan, onActivityResult memulai tunnel.
+                startActivityForResult(prep, REQ_VPN)
+                TunnelState.log("menunggu izin VPN dari sistem…")
+                return
+            }
+        }
+        startTunnelService()
+    }
+
+    private fun startTunnelService() {
+        val server = etServer.text.toString().trim()
+        val domain = etDomain.text.toString().trim().trimEnd('.').lowercase()
+        val localPort = etLocalPort.text.toString().trim().toIntOrNull() ?: 2222
         val q = selectedQtype()
+        val mode = selectedMode()
         val intent = Intent(this, TunnelService::class.java).apply {
             putExtra(TunnelService.EXTRA_SERVER, server)
             putExtra(TunnelService.EXTRA_DOMAIN, domain)
             putExtra(TunnelService.EXTRA_QTYPE_NAME, q.name)
             putExtra(TunnelService.EXTRA_QTYPE_CODE, q.code)
             putExtra(TunnelService.EXTRA_LOCAL_PORT, localPort)
+            putExtra(TunnelService.EXTRA_MODE, mode)
+            putExtra(TunnelService.EXTRA_TOKEN, etToken.text.toString().trim())
+            putExtra(TunnelService.EXTRA_INNER_DNS,
+                etInnerDns.text.toString().trim().ifEmpty { "1.1.1.1" })
         }
-        TunnelState.log("memulai tunnel server=$server qtype=${q.name} port=$localPort")
+        TunnelState.log("memulai tunnel mode=$mode server=$server qtype=${q.name} port=$localPort")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
             startService(intent)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN) {
+            if (resultCode == RESULT_OK) {
+                startTunnelService()
+            } else {
+                Toast.makeText(this, "Izin VPN ditolak — mode VPN tidak bisa berjalan", Toast.LENGTH_LONG).show()
+                TunnelState.status = "Izin VPN ditolak"
+            }
         }
     }
 
@@ -223,6 +291,10 @@ class MainActivity : Activity() {
         o.put("qtype", selectedQtype().name)
         o.put("qtype_code", selectedQtype().code)
         o.put("ssh_port_vps", 22)
+        o.put("mode", selectedMode())
+        o.put("dns_resolver_tunnel", etServer.text.toString().trim())
+        o.put("tunnel_token", etToken.text.toString().trim())
+        o.put("inner_dns", etInnerDns.text.toString().trim())
         o.put("local_port", etLocalPort.text.toString().trim().ifEmpty { "2222" })
         o.put("ssh_user", etSshUser.text.toString().trim())
         o.put("ssh_password", etSshPass.text.toString())
@@ -233,6 +305,10 @@ class MainActivity : Activity() {
         val user = etSshUser.text.toString().trim().ifEmpty { "USERNAME" }
         val port = etLocalPort.text.toString().trim().ifEmpty { "2222" }
         return "ssh -N -D 1080 -p $port $user@127.0.0.1"
+    }
+
+    companion object {
+        private const val REQ_VPN = 1001
     }
 
     private fun copyText(text: String, msg: String) {

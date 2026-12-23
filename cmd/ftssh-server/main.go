@@ -20,6 +20,9 @@ func main() {
 		target     = flag.String("target", "127.0.0.1:22", "tujuan TCP lokal (bawaan SSH port 22)")
 		allowed    = flag.String("allowed-qtypes", "", "daftar QType yang diterima, pisah koma (kosong=recommended)")
 		statusFile = flag.String("status-file", "", "path file status JSON untuk panel")
+		modes      = flag.String("modes", "ssh", "mode sesi: ssh | vpn | both")
+		tunToken   = flag.String("tun-token", "", "token tunnel wajib (kosong = tanpa token)")
+		tunName    = flag.String("tun-name", "fttun0", "nama perangkat TUN untuk mode vpn")
 	)
 	flag.Parse()
 	if *domain == "" {
@@ -35,9 +38,16 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	switch *modes {
+	case "ssh", "vpn", "both":
+	default:
+		fmt.Fprintln(os.Stderr, "-modes harus ssh, vpn, atau both")
+		os.Exit(2)
+	}
 	srv := server.New(server.Config{
 		Listen: *listen, Domain: *domain, Target: *target,
 		Allowed: codes, StatusFile: *statusFile,
+		Modes: *modes, TunnelToken: *tunToken, TunName: *tunName,
 	})
 	done := make(chan os.Signal, 2)
 	signal.Notify(done, syscall.SIGTERM, syscall.SIGINT)

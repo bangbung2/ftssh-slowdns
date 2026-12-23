@@ -28,10 +28,11 @@ const (
 
 // Flag client->server (di label meta query, bukan di frame).
 const (
-	CmdData = 0
-	CmdSYN  = 1
-	CmdFIN  = 2
-	CmdRST  = 3
+	CmdData   = 0
+	CmdSYN    = 1 // sesi SSH (stream TCP ke 127.0.0.1:22)
+	CmdFIN    = 2
+	CmdRST    = 3
+	CmdSYNVPN = 5 // sesi VPN (stream paket IP via TUN di server)
 )
 
 // Frame adalah satuan data tunnel dalam satu jawaban DNS.

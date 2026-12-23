@@ -1,0 +1,15 @@
+[Unit]
+Description=FT SSH SlowDNS - setup perangkat TUN (mode VPN)
+After=network-online.target
+Wants=network-online.target
+Before=ftssh-server.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ftssh/tun-setup.sh
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

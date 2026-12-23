@@ -99,6 +99,7 @@ object DnsCodec {
     const val CMD_SYN = 1
     const val CMD_FIN = 2
     const val CMD_RST = 3
+    const val CMD_SYNVPN = 5 // SYN mode VPN: jawaban membawa IP virtual sesi
 
     fun buildQuery(
         id: Int, domain: String, qtype: Int, sid: String,

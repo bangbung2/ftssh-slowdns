@@ -1,9 +1,12 @@
-// Package server adalah server tunnel SlowDNS versi SSH.
+// Package server adalah server tunnel SlowDNS.
 //
 // Ia mendengarkan UDP 53 sebagai authoritative untuk domain NS yang
-// didelegasikan (mis. ns-ft98.example.ccwu.cc), menerima frame tunnel
-// yang disisipkan pada nama query (protokol: lihat PROTOCOL.md), lalu
-// meneruskan stream TCP-nya ke OpenSSH lokal (127.0.0.1:22 secara bawaan).
+// didelegasikan (mis. ns-ft98.example.ccwu.cc) dan menerima frame tunnel
+// yang disisipkan pada nama query (protokol: lihat PROTOCOL.md).
+// Sesi SSH (CmdSYN) diteruskan sebagai stream TCP ke OpenSSH lokal
+// (127.0.0.1:22 secara bawaan); sesi VPN (CmdSYNVPN) membawa paket IP
+// lewat perangkat TUN server sehingga client Android bisa berfungsi
+// sebagai VPN penuh tanpa aplikasi SSH perantara.
 // Jawaban disusun sesuai QType pilihan client (lihat internal/codec).
 package server
 
@@ -30,10 +33,14 @@ var b32hex = base32.HexEncoding.WithPadding(base32.NoPadding)
 
 // Config konfigurasi server.
 type Config struct {
-	Listen      string   // mis. "0.0.0.0:53"
-	Domain      string   // suffix NS, mis. ns-ft98.1bin.ccwu.cc
-	Target      string   // tujuan TCP lokal, mis. 127.0.0.1:22
-	Allowed     []uint16 // QType yang diterima; nil/kosong = recommended
+	Listen      string    // mis. "0.0.0.0:53"
+	Domain      string    // suffix NS, mis. ns-ft98.1bin.ccwu.cc
+	Target      string    // tujuan TCP lokal, mis. 127.0.0.1:22
+	Allowed     []uint16  // QType yang diterima; nil/kosong = recommended
+	Modes       string    // "ssh" | "vpn" | "both" (kosong = ssh)
+	TunnelToken string    // wajib cocok dengan label sesi bila diisi
+	TUN         TunDevice // perangkat TUN; nil = dibuka dari TunName bila mode VPN aktif
+	TunName     string    // nama perangkat TUN, bawaan fttun0
 	StatusFile  string
 	IdleTimeout time.Duration
 	MaxSessions int
@@ -46,6 +53,7 @@ type Server struct {
 	cfg     Config
 	allowed map[uint16]bool
 	conn    net.PacketConn
+	tun     *tunManager
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -74,6 +82,9 @@ type session struct {
 	inLast  uint32
 	eof     bool
 	closed  bool
+	mode    string // "ssh" | "vpn"
+	vpnIP   string
+	tunConn *tunConn
 	last    time.Time
 	bytesUp int64
 	bytesDn int64
@@ -99,6 +110,12 @@ func New(cfg Config) *Server {
 	if cfg.Logger == nil {
 		cfg.Logger = os.Stderr
 	}
+	if cfg.Modes == "" {
+		cfg.Modes = "ssh"
+	}
+	if cfg.TunName == "" {
+		cfg.TunName = "fttun0"
+	}
 	allowed := map[uint16]bool{}
 	list := cfg.Allowed
 	if len(list) == 0 {
@@ -107,28 +124,56 @@ func New(cfg Config) *Server {
 	for _, c := range list {
 		allowed[c] = true
 	}
-	return &Server{
+	srv := &Server{
 		cfg: cfg, allowed: allowed,
 		sessions: map[string]*session{},
 		qcounts:  map[uint16]int64{},
 		closing:  make(chan struct{}),
 	}
+	if cfg.TUN != nil {
+		srv.tun = newTunManager(cfg.TUN)
+	}
+	return srv
 }
 
 func (s *Server) logf(format string, a ...any) {
 	fmt.Fprintf(s.cfg.Logger, time.Now().Format(time.RFC3339)+" ftssh-server "+format+"\n", a...)
 }
 
+// modeHas melaporkan apakah mode yang diminta aktif pada konfigurasi.
+func modeHas(modes, want string) bool {
+	for _, m := range strings.Split(modes, ",") {
+		if strings.TrimSpace(m) == want {
+			return true
+		}
+	}
+	if modes == "both" {
+		return true
+	}
+	return false
+}
+
 // ListenAndServe memblokir sampai Close dipanggil.
 func (s *Server) ListenAndServe() error {
+	if modeHas(s.cfg.Modes, "vpn") && s.tun == nil {
+		dev, err := OpenTun(s.cfg.TunName)
+		if err != nil {
+			return fmt.Errorf("mode VPN aktif tapi TUN tidak bisa dibuka: %w", err)
+		}
+		s.tun = newTunManager(dev)
+	}
+	if s.tun != nil {
+		go s.tun.routeLoop(s.closing, s.logf)
+	}
 	pc, err := net.ListenPacket("udp", s.cfg.Listen)
 	if err != nil {
 		return err
 	}
 	s.conn = pc
 	s.started = time.Now()
-	s.logf("listen %s domain=%s target=%s allowed=%s",
-		s.cfg.Listen, s.cfg.Domain, s.cfg.Target, qtype.JoinNames(s.allowedCodes()))
+	s.logf("listen %s domain=%s target=%s modes=%s token=%v allowed=%s",
+		s.cfg.Listen, s.cfg.Domain, s.cfg.Target, s.cfg.Modes, s.cfg.TunnelToken != "",
+		qtype.JoinNames(s.allowedCodes()))
 	go s.reapLoop()
 	defer func() {
 		s.writeStatus(true)
@@ -168,6 +213,11 @@ func (s *Server) Close() {
 		if s.conn != nil {
 			s.conn.Close()
 		}
+		if s.tun != nil {
+			if c, ok := s.tun.dev.(io.Closer); ok {
+				c.Close()
+			}
+		}
 	})
 }
 
@@ -193,6 +243,9 @@ func (s *Server) reapOld() {
 		idle := sess.last.Before(cutoff)
 		sess.mu.Unlock()
 		if idle {
+			if s.tun != nil && sess.vpnIP != "" {
+				s.tun.unregister(sess.vpnIP)
+			}
 			sess.conn.Close()
 			delete(s.sessions, id)
 		}
@@ -242,14 +295,23 @@ func (s *Server) HandlePacket(pkt []byte) []byte {
 			[]dnsmsg.Question{ques}, nil)
 	}
 	n := len(body)
-	sid := body[n-4]
+	rawSID := body[n-4]
+	sid, tokenGiven := splitSIDLabel(rawSID)
 	seq, err1 := strconv.ParseUint(body[n-3], 10, 32)
 	ack, err2 := strconv.ParseUint(body[n-2], 10, 32)
 	cmd, err3 := strconv.ParseUint(body[n-1], 10, 32)
 	dataLabel := strings.Join(body[:n-4], "")
-	if err1 != nil || err2 != nil || err3 != nil || !validSID(sid) {
+	frameFor := func(f codec.Frame) []byte {
+		return s.frameResponse(q, ques, domain, f)
+	}
+	if err1 != nil || err2 != nil || err3 != nil || !validSID(sid) ||
+		strings.Count(rawSID, "-") > 1 {
 		return dnsmsg.Build(q.ID, responseFlags(q, rcodeFormErr),
 			[]dnsmsg.Question{ques}, nil)
+	}
+	if s.cfg.TunnelToken != "" && tokenGiven != s.cfg.TunnelToken {
+		s.logf("token tunnel tidak cocok (sid=%s)", sid)
+		return frameFor(codec.Frame{Flags: codec.FlagRST})
 	}
 	if !s.allowed[ques.Type] {
 		s.logf("qtype %s tidak diizinkan (query sid=%s)", qtypeName(ques.Type), sid)
@@ -271,10 +333,6 @@ func (s *Server) HandlePacket(pkt []byte) []byte {
 	sess := s.sessions[sid]
 	s.mu.Unlock()
 
-	frameFor := func(f codec.Frame) []byte {
-		return s.frameResponse(q, ques, domain, f)
-	}
-
 	if uint32(cmd) == codec.CmdRST {
 		if sess != nil {
 			s.removeSession(sid, sess)
@@ -282,13 +340,32 @@ func (s *Server) HandlePacket(pkt []byte) []byte {
 		return frameFor(codec.Frame{Flags: codec.FlagRST})
 	}
 
-	if uint32(cmd) == codec.CmdSYN && sess == nil {
-		ns, err := s.newSession(sid)
-		if err != nil {
-			s.logf("sid=%s dial %s gagal: %v", sid, s.cfg.Target, err)
+	assignedIP := ""
+	if uint32(cmd) == codec.CmdSYNVPN {
+		if !modeHas(s.cfg.Modes, "vpn") {
 			return frameFor(codec.Frame{Flags: codec.FlagRST})
 		}
-		sess = ns
+		if sess == nil {
+			ns, err := s.newVPNSession(sid)
+			if err != nil {
+				s.logf("sid=%s sesi VPN gagal: %v", sid, err)
+				return frameFor(codec.Frame{Flags: codec.FlagRST})
+			}
+			sess = ns
+		}
+		assignedIP = sess.vpnIP
+	} else if uint32(cmd) == codec.CmdSYN {
+		if !modeHas(s.cfg.Modes, "ssh") {
+			return frameFor(codec.Frame{Flags: codec.FlagRST})
+		}
+		if sess == nil {
+			ns, err := s.newSession(sid)
+			if err != nil {
+				s.logf("sid=%s dial %s gagal: %v", sid, s.cfg.Target, err)
+				return frameFor(codec.Frame{Flags: codec.FlagRST})
+			}
+			sess = ns
+		}
 	}
 
 	if sess == nil {
@@ -296,6 +373,12 @@ func (s *Server) HandlePacket(pkt []byte) []byte {
 	}
 
 	fr := sess.handle(uint32(seq), uint32(ack), uint32(cmd), data, ques.Type, s)
+	if assignedIP != "" {
+		// Jawaban SYN VPN membawa IP virtual sesi (4 byte) pada data frame.
+		fr.Seq = 0
+		fr.Flags = 0
+		fr.Data = net.ParseIP(assignedIP).To4()
+	}
 	s.mu.Lock()
 	s.bytesUp += sess.bytesUp - sess.countedUp
 	sess.countedUp = sess.bytesUp
@@ -361,6 +444,14 @@ func validSID(sid string) bool {
 	return true
 }
 
+// splitSIDLabel memecah label sesi "sid" atau "sid-token".
+func splitSIDLabel(raw string) (string, string) {
+	if i := strings.Index(raw, "-"); i >= 0 {
+		return raw[:i], raw[i+1:]
+	}
+	return raw, ""
+}
+
 func (s *Server) newSession(sid string) (*session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,10 +462,31 @@ func (s *Server) newSession(sid string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess := &session{id: sid, conn: conn, nextOut: 1, last: time.Now()}
+	sess := &session{id: sid, conn: conn, mode: "ssh", nextOut: 1, last: time.Now()}
 	s.sessions[sid] = sess
 	go sess.reader(s)
 	s.logf("sid=%s sesi baru ke %s", sid, s.cfg.Target)
+	return sess, nil
+}
+
+func (s *Server) newVPNSession(sid string) (*session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sessions) >= s.cfg.MaxSessions {
+		return nil, fmt.Errorf("batas sesi tercapai")
+	}
+	if s.tun == nil {
+		return nil, fmt.Errorf("perangkat TUN tidak tersedia")
+	}
+	sess := &session{id: sid, nextOut: 1, last: time.Now()}
+	conn, err := s.tun.allocate(sess)
+	if err != nil {
+		return nil, err
+	}
+	sess.conn = conn
+	s.sessions[sid] = sess
+	go sess.reader(s)
+	s.logf("sid=%s sesi VPN ip=%s", sid, sess.vpnIP)
 	return sess, nil
 }
 
@@ -384,6 +496,9 @@ func (s *Server) removeSession(sid string, sess *session) {
 		delete(s.sessions, sid)
 	}
 	s.mu.Unlock()
+	if s.tun != nil && sess.vpnIP != "" {
+		s.tun.unregister(sess.vpnIP)
+	}
 	sess.conn.Close()
 }
 
@@ -517,12 +632,14 @@ func (s *Server) writeStatus(force bool) {
 		"started_at":   s.started.Format(time.RFC3339),
 		"domain":       s.cfg.Domain,
 		"target":       s.cfg.Target,
+		"modes":        s.cfg.Modes,
 		"allowed":      qtype.JoinNames(s.allowedCodes()),
 		"sessions":     len(s.sessions),
 		"max_sessions": s.cfg.MaxSessions,
 		"queries":      s.queries,
 		"bytes_up":     s.bytesUp,
 		"bytes_down":   s.bytesDn,
+		"tun_sessions": tunCount(s),
 		"qtype_counts": qc,
 		"updated_at":   time.Now().Format(time.RFC3339),
 	}
@@ -536,4 +653,12 @@ func (s *Server) writeStatus(force bool) {
 	if err := os.WriteFile(tmp, b, 0o644); err == nil {
 		os.Rename(tmp, s.cfg.StatusFile)
 	}
+}
+
+// tunCount aman dipanggil dari writeStatus (manager TUN opsional).
+func tunCount(s *Server) int {
+	if s.tun == nil {
+		return 0
+	}
+	return s.tun.count()
 }

@@ -249,20 +249,25 @@ def user_dict(u):
     }
 
 
-def user_config_text(conf, u, qtype=None):
+def user_config_text(conf, u, qtype=None, token=None, mode=None):
     q = qtype or conf.get("default_qtype", "TXT")
     domain = conf.get("domain", "")
     ns = conf.get("ns_domain", "")
     ip = conf.get("public_ip", "")
+    mode = mode or conf.get("mode", "ssh")
+    token = conf.get("tunnel_token", "") if token is None else token
     lines = [
         "Konfigurasi FT SSH SlowDNS (APK / ftssh-client):",
         f"Domain (A record) : {domain}",
         f"Domain NS         : {ns}",
-        f"Server DNS tunnel : {ip}:53",
+        f"DNS Resolver Tunnel: {ip}:53",
+        f"Mode APK          : VPN langsung (pilih ini di APK; SSH hanya bila perlu)",
+        f"Mode server       : {mode}",
+        f"Token Tunnel      : {token or '(kosong - server tidak memakai token)'}",
+        f"DNS dalam VPN     : 1.1.1.1",
         f"QType             : {q}",
-        f"Port SSH di VPS   : {conf.get('ssh_port', 22)} (target tunnel)",
+        f"Port SSH di VPS   : {conf.get('ssh_port', 22)} (target tunnel mode SSH)",
         f"Port forward lokal: 2222  ->  contoh: ssh -N -p 2222 {u['username']}@127.0.0.1",
-        f"SOCKS via SSH     : ssh -D 1080 -p 2222 {u['username']}@127.0.0.1",
         f"Username SSH      : {u['username']}",
         f"Password SSH      : {u['ssh_password']}",
     ]
@@ -326,10 +331,13 @@ class App:
             allowed = self._recommended()
         if default not in allowed:
             default = allowed[0]
+        token = vals.get("tunnel_token") or self.conf.get("tunnel_token", "")
         return {
             "domain": self.conf.get("domain", ""),
             "ns_domain": self.conf.get("ns_domain", ""),
             "ssh_port": int(self.conf.get("ssh_port", 22)),
+            "mode": self.conf.get("mode", "ssh"),
+            "tunnel_token": token,
             "default_qtype": default,
             "allowed_qtypes": allowed,
         }
@@ -351,22 +359,35 @@ class App:
         if default not in allowed:
             raise ApiError(
                 400, "default_qtype harus termasuk allowed_qtypes")
+        token = cur["tunnel_token"]
+        if payload.get("rotate_token"):
+            token = secrets.token_hex(16)
+        elif "tunnel_token" in payload:
+            token = str(payload["tunnel_token"] or "").strip().lower()
+            if token and not re.fullmatch(r"[a-f0-9]{16,64}", token):
+                raise ApiError(400, "token tunnel harus heksadesimal "
+                                    "16-64 karakter (atau kosong)")
         db().execute("INSERT INTO settings(key,value) VALUES('default_qtype',?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                      (default,))
         db().execute("INSERT INTO settings(key,value) VALUES('allowed_qtypes',?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                      (",".join(allowed),))
-        self.audit(me["username"], "settings qtype",
-                   f"default={default} allowed={','.join(allowed)}")
+        db().execute("INSERT INTO settings(key,value) VALUES('tunnel_token',?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (token,))
+        self.audit(me["username"], "settings qtype/token",
+                   f"default={default} allowed={','.join(allowed)} "
+                   f"token={'diubah' if token != cur['tunnel_token'] else 'tetap'}")
         if self.manage_files:
-            self.sync_settings_files(default, allowed)
+            self.sync_settings_files(default, allowed, token)
             self.linux.restart_server()
         self.conf["default_qtype"] = default
         self.conf["allowed_qtypes"] = allowed
+        self.conf["tunnel_token"] = token
         return self.get_settings()
 
-    def sync_settings_files(self, default, allowed):
+    def sync_settings_files(self, default, allowed, token=""):
         etc = os.environ.get("FTSSH_ETC", ETC)
         # config.json: pertahankan kunci lain.
         try:
@@ -377,6 +398,7 @@ class App:
         conf.pop("_qtypes", None)
         conf["default_qtype"] = default
         conf["allowed_qtypes"] = allowed
+        conf["tunnel_token"] = token
         tmp = os.path.join(etc, "config.json.tmp")
         with open(tmp, "w") as f:
             json.dump(conf, f, indent=1)
@@ -386,6 +408,8 @@ class App:
             f"FTSSH_DOMAIN={conf.get('domain','')}",
             f"FTSSH_NS_DOMAIN={conf.get('ns_domain','')}",
             f"FTSSH_SSH_PORT={int(conf.get('ssh_port', 22))}",
+            f"FTSSH_MODES={conf.get('mode', 'ssh')}",
+            f"FTSSH_TUNNEL_TOKEN={token}",
             f"FTSSH_ALLOWED_QTYPES={','.join(allowed)}",
             f"FTSSH_DEFAULT_QTYPE={default}",
             "FTSSH_STATUS_FILE=/run/ftssh/status.json",
@@ -771,8 +795,9 @@ def api_dispatch(app, me, method, parts, body, ip):
         if method == "GET":
             u = app.get_user(me, name)
             s = app.get_settings()
-            u["config_text"] = user_config_text(app.conf, u,
-                                                s["default_qtype"])
+            u["config_text"] = user_config_text(
+                app.conf, u, s["default_qtype"],
+                token=s["tunnel_token"], mode=s["mode"])
             u["config_qtype"] = s["default_qtype"]
             return u
         if method in ("POST", "PATCH"):

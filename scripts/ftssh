@@ -26,6 +26,7 @@ status() {
   echo "FT SSH SlowDNS $(conf version)  panel https://$(conf domain)/"
   echo "  domain=$(conf domain) ns=$(conf ns_domain) ssh_target=127.0.0.1:$(conf ssh_port) default_qtype=$(conf default_qtype)"
   echo "  allowed_qtypes=$(conf_list allowed_qtypes)"
+  echo "  mode=$(conf mode)  token_tunnel=$(conf tunnel_token)"
   for s in ftssh-server ftssh-panel ssh; do
     printf '  %-14s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
   done
@@ -77,6 +78,29 @@ if want not in allowed:
     allowed.append(want)
 app.update_settings(row, {"allowed_qtypes": allowed, "default_qtype": want})
 print(f"default_qtype={want} allowed={','.join(app.get_settings()['allowed_qtypes'])}")
+P
+    ;;
+  token)
+    ACT=${2:-status}
+    as_ftssh python3 - "$ACT" <<'P'
+import os, sys, secrets
+sys.path.insert(0, "/usr/local/lib/ftssh/panel")
+os.environ.setdefault("FTSSH_ETC", "/etc/ftssh")
+import ftssh_panel as p
+p.init_db()
+conf = p.load_conf()
+app = p.App(conf)
+row = p.db().execute("SELECT * FROM admins WHERE role='admin' ORDER BY username LIMIT 1").fetchone()
+if not row:
+    raise SystemExit("belum ada admin panel")
+act = sys.argv[1]
+if act in ("", "status", "show"):
+    print("token tunnel:", app.get_settings()["tunnel_token"] or "(kosong)")
+elif act in ("rotasi", "rotate"):
+    s = app.update_settings(row, {"rotate_token": True})
+    print("token tunnel baru:", s["tunnel_token"])
+else:
+    raise SystemExit("pakai: ftssh token [status|rotasi]")
 P
     ;;
   cert)
@@ -133,6 +157,7 @@ ftssh log                   log terbaru
 ftssh password [NAMA]       buat/reset password admin panel
 ftssh qtypes                daftar 97 QType yang didukung
 ftssh qtype NAMA            set default QType (mis. TXT, MX, NULL)
+ftssh token [status|rotasi] tampilkan/rotasi token tunnel (mode VPN)
 ftssh cert                  ambil sertifikat Let's Encrypt untuk panel
 ftssh backup [FILE]         backup database akun
 ftssh restore FILE          pulihkan database akun

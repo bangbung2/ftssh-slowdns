@@ -22,7 +22,8 @@ Nama query (semua huruf kecil):
 | `sid` | ID sesi, 8 digit hex acak per koneksi TCP lokal. |
 | `seq` | Nomor urut chunk upstream yang dibawa query ini (chunks diberi nomor mulai 1; poll mengulang nomor terakhir yang sudah di-ACK). |
 | `ack` | Nomor chunk downstream (`seq` jawaban) tertinggi yang sudah diterima client secara berurutan. |
-| `cmd` | `0`=data/poll, `1`=SYN (buka sesi), `2`=FIN (sisi client EOF), `3`=RST (tutup sesi). |
+| `cmd` | `0`=data/poll, `1`=SYN (buka sesi SSH), `2`=FIN (sisi client EOF), `3`=RST (tutup sesi), `5`=SYN VPN (buka sesi VPN; jawaban membawa IP virtual sesi 4 byte pada data frame). |
+| `sid` | Label sesi `sid` atau `sid-token` (token tunnel dari panel, bila server memintanya). Server menolak sesi yang tokennya tidak cocok. |
 | `domain-ns` | Domain NS tunnel, mis. `ns-ft98.1bin.ccwu.cc`. |
 
 Kelas selalu `IN`, QType = pilihan pengguna (fitur pilihan QType). Query

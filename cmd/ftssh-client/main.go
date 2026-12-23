@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"ftssh/internal/client"
@@ -22,6 +21,8 @@ func main() {
 		domain     = flag.String("domain", "", "domain NS tunnel (wajib)")
 		qtypeNameV = flag.String("qtype", "TXT", "QType untuk jawaban tunnel (fitur pilihan QType)")
 		listen     = flag.String("listen", "127.0.0.1:2222", "listener TCP lokal")
+		mode       = flag.String("mode", "ssh", "mode: ssh (forward lokal) | vpn (hanya APK/library)")
+		token      = flag.String("token", "", "token tunnel dari panel (bila server memintanya)")
 		list       = flag.Bool("list-qtypes", false, "tampilkan katalog QType lalu keluar")
 	)
 	flag.Parse()
@@ -41,10 +42,17 @@ func main() {
 		fmt.Fprintf(os.Stderr, "QType tidak dikenal: %s (pakai -list-qtypes)\n", *qtypeNameV)
 		os.Exit(2)
 	}
-	_ = strings.TrimSpace
+	if *mode == "vpn" {
+		fmt.Fprintln(os.Stderr, "client desktop belum menyediakan perangkat TUN; mode VPN dipakai lewat APK Android (atau library internal/client dengan PacketIn/PacketOut). Mode SSH tetap: -mode ssh")
+		os.Exit(2)
+	}
+	if *mode != "ssh" {
+		fmt.Fprintln(os.Stderr, "-mode harus ssh atau vpn")
+		os.Exit(2)
+	}
 	c := client.New(client.Config{
 		Server: *serverAddr, Domain: *domain,
-		QType: info.Code, Listen: *listen,
+		QType: info.Code, Listen: *listen, Mode: *mode, Token: *token,
 	})
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()

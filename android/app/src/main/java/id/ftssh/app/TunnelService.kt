@@ -3,22 +3,57 @@ package id.ftssh.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import id.ftssh.tunnel.TunnelClient
 import id.ftssh.tunnel.TunnelState
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.DatagramSocket
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
-class TunnelService : Service() {
+/**
+ * Service tunnel. Dua mode:
+ * - "ssh": foreground service biasa — TunnelClient membuka listener
+ *   127.0.0.1:<port> untuk aplikasi SSH eksternal.
+ * - "vpn": VpnService penuh — setelah server menetapkan IP virtual,
+ *   perangkat TUN dibuat (addAddress IP sesi, route default 0.0.0.0/0,
+ *   DNS = DNS dalam VPN) dan paket IP mengalir lewat tunnel DNS.
+ *   Socket UDP tunnel sendiri di-protect() agar tidak loop ke TUN.
+ */
+class TunnelService : VpnService() {
     private var client: TunnelClient? = null
     private var thread: Thread? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    // Antrian paket TUN <-> TunnelClient (mode vpn)
+    private val packetIn = LinkedBlockingQueue<ByteArray>(128)
+    private val packetOut = LinkedBlockingQueue<ByteArray>(128)
+    private var tunFd: ParcelFileDescriptor? = null
+    private var tunIn: FileInputStream? = null
+    private var tunOut: FileOutputStream? = null
+    @Volatile private var tunRunning = false
+    private var tunReader: Thread? = null
+    private var tunWriter: Thread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
+
+    override fun onRevoke() {
+        TunnelState.log("VPN dicabut sistem (onRevoke)")
+        stopAll()
+        stopSelf()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stopAll()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -27,23 +62,53 @@ class TunnelService : Service() {
         val qname = intent?.getStringExtra(EXTRA_QTYPE_NAME) ?: "TXT"
         val qcode = intent?.getIntExtra(EXTRA_QTYPE_CODE, 16) ?: 16
         val localPort = intent?.getIntExtra(EXTRA_LOCAL_PORT, 2222) ?: 2222
+        val mode = intent?.getStringExtra(EXTRA_MODE) ?: "ssh"
+        val token = intent?.getStringExtra(EXTRA_TOKEN) ?: ""
+        val innerDns = intent?.getStringExtra(EXTRA_INNER_DNS) ?: "1.1.1.1"
 
-        startForegroundWithNotification(qname)
+        startForegroundWithNotification(qname, mode)
         stopClient()
-        TunnelState.status = "Menghubungi tunnel…"
-        val c = TunnelClient(
-            serverHostPort = server,
-            domain = domain,
-            qtypeName = qname,
-            qtypeCode = qcode,
-            localPort = localPort,
-            log = { TunnelState.log(it) },
-            onStatus = { TunnelState.status = it },
-        )
-        client = c
+        packetIn.clear()
+        packetOut.clear()
+
+        if (mode == "vpn") {
+            TunnelState.status = "VPN: menghubungi tunnel…"
+            val c = TunnelClient(
+                serverHostPort = server,
+                domain = domain,
+                qtypeName = qname,
+                qtypeCode = qcode,
+                localPort = localPort,
+                mode = "vpn",
+                token = token,
+                packetIn = packetIn,
+                packetOut = packetOut,
+                onAssignedIp = { ip ->
+                    mainHandler.post { establishTun(ip, innerDns) }
+                },
+                protectSocket = { sock: DatagramSocket -> protect(sock) },
+                log = { TunnelState.log(it) },
+                onStatus = { TunnelState.status = it },
+            )
+            client = c
+        } else {
+            TunnelState.status = "Menghubungi tunnel…"
+            val c = TunnelClient(
+                serverHostPort = server,
+                domain = domain,
+                qtypeName = qname,
+                qtypeCode = qcode,
+                localPort = localPort,
+                mode = "ssh",
+                token = token,
+                log = { TunnelState.log(it) },
+                onStatus = { TunnelState.status = it },
+            )
+            client = c
+        }
         thread = Thread {
             try {
-                c.run()
+                client?.run()
             } catch (e: Exception) {
                 TunnelState.log("fatal: ${e.message}")
                 TunnelState.status = "Gagal: ${e.message}"
@@ -53,26 +118,116 @@ class TunnelService : Service() {
     }
 
     override fun onDestroy() {
-        stopClient()
+        stopAll()
         TunnelState.status = "Berhenti"
         super.onDestroy()
+    }
+
+    private fun stopAll() {
+        stopClient()
     }
 
     private fun stopClient() {
         try { client?.stop() } catch (_: Exception) {}
         client = null
+        closeTun()
     }
 
-    private fun startForegroundWithNotification(qtype: String) {
+    /** Membuat perangkat TUN dengan IP virtual dari server, lalu menjalankan bridge I/O. */
+    private fun establishTun(assignedIp: String, innerDns: String) {
+        try {
+            closeTun()
+            val dns = innerDns.trim().ifEmpty { "1.1.1.1" }
+            val dnsOk = dns.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
+            val builder = Builder()
+                .setSession("FT SSH SlowDNS")
+                .setMtu(1400)
+                .addAddress(assignedIp, 24)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(if (dnsOk) dns else "1.1.1.1")
+            val fd = builder.establish()
+            if (fd == null) {
+                TunnelState.log("gagal membuat TUN (establish null) — izin VPN mungkin belum diberikan")
+                TunnelState.status = "Gagal membuat VPN TUN"
+                return
+            }
+            tunFd = fd
+            tunIn = FileInputStream(fd.fileDescriptor)
+            tunOut = FileOutputStream(fd.fileDescriptor)
+            tunRunning = true
+            TunnelState.log("TUN aktif ip=$assignedIp dns=${if (dnsOk) dns else "1.1.1.1"}")
+            TunnelState.status = "VPN aktif — semua aplikasi lewat tunnel (IP $assignedIp)"
+
+            // TUN -> tunnel
+            tunReader = Thread {
+                val tin = tunIn ?: return@Thread
+                val buf = ByteArray(32767)
+                var dropped = 0
+                while (tunRunning) {
+                    try {
+                        val n = tin.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            val pkt = buf.copyOf(n)
+                            if (!packetIn.offer(pkt, 3, TimeUnit.SECONDS)) {
+                                dropped++
+                                if (dropped == 1 || dropped % 50 == 0) {
+                                    TunnelState.log("antrian TUN penuh, paket dibuang (total $dropped)")
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (tunRunning) TunnelState.log("baca TUN berakhir: ${e.message}")
+                        break
+                    }
+                }
+            }.apply { name = "ftssh-tun-read"; isDaemon = true; start() }
+
+            // tunnel -> TUN
+            tunWriter = Thread {
+                val tout = tunOut ?: return@Thread
+                while (tunRunning) {
+                    try {
+                        val pkt = packetOut.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                        tout.write(pkt)
+                        tout.flush()
+                    } catch (e: Exception) {
+                        if (tunRunning) TunnelState.log("tulis TUN berakhir: ${e.message}")
+                        break
+                    }
+                }
+            }.apply { name = "ftssh-tun-write"; isDaemon = true; start() }
+        } catch (e: Exception) {
+            TunnelState.log("establish TUN gagal: ${e.message}")
+            TunnelState.status = "Gagal membuat VPN TUN: ${e.message}"
+        }
+    }
+
+    private fun closeTun() {
+        tunRunning = false
+        try { tunWriter?.interrupt() } catch (_: Exception) {}
+        try { tunReader?.interrupt() } catch (_: Exception) {}
+        try { tunIn?.close() } catch (_: Exception) {}
+        try { tunOut?.close() } catch (_: Exception) {}
+        try { tunFd?.close() } catch (_: Exception) {}
+        tunIn = null; tunOut = null; tunFd = null
+        tunReader = null; tunWriter = null
+    }
+
+    private fun startForegroundWithNotification(qtype: String, mode: String) {
         val nm = getSystemService(NotificationManager::class.java)
         val channelId = "ftssh_tunnel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
                 NotificationChannel(channelId, "Tunnel FT SSH", NotificationManager.IMPORTANCE_LOW))
         }
+        val text = if (mode == "vpn")
+            "VPN langsung lewat tunnel DNS (QType $qtype)"
+        else
+            "Tunnel DNS QType $qtype berjalan"
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("FT SSH SlowDNS aktif")
-            .setContentText("Tunnel DNS QType $qtype berjalan")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
             .build()
@@ -90,6 +245,9 @@ class TunnelService : Service() {
         const val EXTRA_QTYPE_NAME = "qtype_name"
         const val EXTRA_QTYPE_CODE = "qtype_code"
         const val EXTRA_LOCAL_PORT = "local_port"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_TOKEN = "token"
+        const val EXTRA_INNER_DNS = "inner_dns"
         private const val NOTIF_ID = 4211
     }
 }
