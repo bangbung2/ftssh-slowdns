@@ -42,6 +42,8 @@ class TunnelService : VpnService() {
     private var tunReader: Thread? = null
     private var tunWriter: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var tunUpCount = 0
+    @Volatile private var tunDownCount = 0
 
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
@@ -140,6 +142,7 @@ class TunnelService : VpnService() {
             val dns = innerDns.trim().ifEmpty { "1.1.1.1" }
             val dnsOk = dns.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
             val builder = Builder()
+                .setBlocking(true)
                 .setSession("FT SSH SlowDNS")
                 .setMtu(1400)
                 .addAddress(assignedIp, 24)
@@ -155,7 +158,12 @@ class TunnelService : VpnService() {
             tunIn = FileInputStream(fd.fileDescriptor)
             tunOut = FileOutputStream(fd.fileDescriptor)
             tunRunning = true
+            tunUpCount = 0
+            tunDownCount = 0
             TunnelState.log("TUN aktif ip=$assignedIp dns=${if (dnsOk) dns else "1.1.1.1"}")
+            // Socket tunnel dilindungi lagi sekarang setelah TUN ada —
+            // ini yang mencegah query tunnel loop ke dalam TUN sendiri.
+            client?.onTunEstablished()
             TunnelState.status = "VPN aktif — semua aplikasi lewat tunnel (IP $assignedIp)"
 
             // TUN -> tunnel
@@ -163,22 +171,33 @@ class TunnelService : VpnService() {
                 val tin = tunIn ?: return@Thread
                 val buf = ByteArray(32767)
                 var dropped = 0
+                var readErrors = 0
                 while (tunRunning) {
-                    try {
-                        val n = tin.read(buf)
-                        if (n < 0) break
-                        if (n > 0) {
-                            val pkt = buf.copyOf(n)
-                            if (!packetIn.offer(pkt, 3, TimeUnit.SECONDS)) {
-                                dropped++
-                                if (dropped == 1 || dropped % 50 == 0) {
-                                    TunnelState.log("antrian TUN penuh, paket dibuang (total $dropped)")
-                                }
+                    val n = try {
+                        tin.read(buf)
+                    } catch (e: Exception) {
+                        if (!tunRunning) break
+                        readErrors++
+                        if (readErrors <= 3 || readErrors % 50 == 0) {
+                            TunnelState.log("baca TUN error ke-$readErrors (${e.javaClass.simpleName}: ${e.message}) — coba lanjut")
+                        }
+                        try { Thread.sleep(100) } catch (_: InterruptedException) {}
+                        continue
+                    }
+                    if (n < 0) break
+                    if (n > 0) {
+                        val pkt = buf.copyOf(n)
+                        if (packetIn.offer(pkt, 3, TimeUnit.SECONDS)) {
+                            val c = ++tunUpCount
+                            if (c == 1 || c == 25 || c == 100 || c == 500 || c % 1000 == 0) {
+                                TunnelState.log("paket TUN->tunnel: $c")
+                            }
+                        } else {
+                            dropped++
+                            if (dropped == 1 || dropped % 50 == 0) {
+                                TunnelState.log("antrian TUN penuh, paket dibuang (total $dropped)")
                             }
                         }
-                    } catch (e: Exception) {
-                        if (tunRunning) TunnelState.log("baca TUN berakhir: ${e.message}")
-                        break
                     }
                 }
             }.apply { name = "ftssh-tun-read"; isDaemon = true; start() }
@@ -191,6 +210,10 @@ class TunnelService : VpnService() {
                         val pkt = packetOut.poll(500, TimeUnit.MILLISECONDS) ?: continue
                         tout.write(pkt)
                         tout.flush()
+                        val c = ++tunDownCount
+                        if (c == 1 || c == 25 || c == 100 || c == 500 || c % 1000 == 0) {
+                            TunnelState.log("paket tunnel->TUN: $c")
+                        }
                     } catch (e: Exception) {
                         if (tunRunning) TunnelState.log("tulis TUN berakhir: ${e.message}")
                         break

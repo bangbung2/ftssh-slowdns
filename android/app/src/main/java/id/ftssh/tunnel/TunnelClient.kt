@@ -50,7 +50,33 @@ class TunnelClient(
     private var serverSocket: ServerSocket? = null
     private var udp: DatagramSocket? = null
     @Volatile private var currentLocal: Socket? = null
+    @Volatile private var socketProtected = false
+    @Volatile private var protectAttempts = 0
     private val random = SecureRandom()
+
+    /** Mencoba protect socket UDP agar bypass TUN; diulang sampai berhasil. */
+    fun tryProtect(reason: String) {
+        if (socketProtected) return
+        val sock = udp ?: return
+        protectAttempts++
+        val ok = try {
+            protectSocket?.invoke(sock) ?: true
+        } catch (e: Exception) {
+            log("protect($reason) error: ${e.message}")
+            false
+        }
+        if (ok) {
+            socketProtected = true
+            log("socket tunnel TER-PROTECT/bypass TUN ($reason, percobaan ke-$protectAttempts)")
+        } else if (protectAttempts <= 3 || protectAttempts % 20 == 0) {
+            log("protect socket gagal ($reason, percobaan $protectAttempts) — akan diulang")
+        }
+    }
+
+    /** Dipanggil service setelah perangkat TUN berhasil dibuat. */
+    fun onTunEstablished() {
+        if (isVpn) tryProtect("TUN aktif")
+    }
 
     fun stop() {
         running = false
@@ -65,14 +91,13 @@ class TunnelClient(
         val addr = InetAddress.getByName(parts[0])
         val port = parts[1].toInt()
         val socket = DatagramSocket()
-        // Di mode VPN socket ini wajib bypass TUN, kalau tidak query
-        // tunnel akan berputar ke dalam tunnel sendiri.
-        val protectedOk = protectSocket?.invoke(socket) ?: true
-        if (isVpn && !protectedOk) {
-            log("peringatan: protect() socket gagal — query tunnel bisa loop ke TUN")
-        }
-        socket.connect(addr, port)
         udp = socket
+        // Di mode VPN socket ini wajib bypass TUN, kalau tidak query
+        // tunnel akan berputar ke dalam tunnel sendiri. protect() bisa
+        // gagal di awal (layanan VPN belum ter-bind sistem), jadi dicoba
+        // lagi sebelum query & sesudah TUN aktif sampai berhasil.
+        if (isVpn) tryProtect("awal")
+        socket.connect(addr, port)
 
         if (isVpn) {
             val pin = packetIn
@@ -147,6 +172,7 @@ class TunnelClient(
             val id = random.nextInt(65536)
             val pkt = DnsCodec.buildQuery(id, domain, qtypeCode, sidLabel, seq, ack, cmd, data)
             val sock = udp ?: throw IOException("socket UDP tertutup")
+            if (isVpn && !socketProtected) tryProtect("sebelum query")
             sock.send(DatagramPacket(pkt, pkt.size))
             val deadline = System.currentTimeMillis() + 4000
             while (System.currentTimeMillis() < deadline) {
